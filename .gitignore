@@ -1,0 +1,36 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# PyTorch checkpoints
+*.pt
+*.pth
+*.ckpt
+
+# Scientific data & pipeline outputs
+*.fits
+*.fit
+*.fts
+*.fits.gz
+*.npy
+*.npz
+*.csv
+*.png
+*_run_metadata.json
+*.log
+
+# Environments & OS
+.venv/
+venv/
+.DS_Store
+.idea/
+.vscode/
