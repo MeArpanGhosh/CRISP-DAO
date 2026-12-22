@@ -59,7 +59,7 @@ def _moment_ellipticity(
     half = max(3, int(round(2.0 * float(fwhm))))
     r2_lim = float(half) ** 2
     out = np.full(len(xs), np.nan, dtype=float)
-    for idx, (xc, yc) in enumerate(zip(xs, ys)):
+    for idx, (xc, yc) in enumerate(zip(xs, ys, strict=False)):
         if not (np.isfinite(xc) and np.isfinite(yc)):
             continue
         xi, yi = int(round(float(xc))), int(round(float(yc)))
@@ -177,7 +177,7 @@ def run_find(
         xs = np.asarray(raw_sources[x_col], dtype=float)
         ys = np.asarray(raw_sources[y_col], dtype=float)
         raw_peaks = np.array(
-            [_extract_raw_peak(data, xc, yc) for xc, yc in zip(xs, ys)], dtype=float
+            [_extract_raw_peak(data, xc, yc) for xc, yc in zip(xs, ys, strict=False)], dtype=float
         )
 
         valid_peak = (

@@ -324,7 +324,7 @@ def prepare_fit_inputs(
                     y0 = slc_y.start or 0
                     x0 = slc_x.start or 0
                     rel_y, rel_x = np.nonzero(np.isfinite(data[slc_y, slc_x]))
-                    for ry, rx in zip(rel_y, rel_x):
+                    for ry, rx in zip(rel_y, rel_x, strict=False):
                         unique_pixels.add((y0 + int(ry), x0 + int(rx)))
                 n_unique = len(unique_pixels)
                 if n_unique < 3 * k:

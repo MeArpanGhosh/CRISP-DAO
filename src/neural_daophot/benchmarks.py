@@ -921,7 +921,7 @@ def _run_staged_sweep(
         staged_base = Path(stage_dir) / res_path.name
         staged_csv = Path(stage_dir) / csv_path.name
         staged_metas: list[tuple[Path, Path]] = []
-        for val, (_, meta_dst) in zip(values, meta_targets):
+        for val, (_, meta_dst) in zip(values, meta_targets, strict=False):
             tag = tag_fn(val)
             run_args = argparse.Namespace(**vars(args))
             setattr(run_args, attr_name, val)

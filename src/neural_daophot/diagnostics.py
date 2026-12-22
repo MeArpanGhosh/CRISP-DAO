@@ -55,7 +55,8 @@ def _draw_circles(
         return
     r = max(float(radius), min_radius)
     patches = [
-        Circle((float(xi), float(yi)), radius=r) for xi, yi in zip(x_arr[valid], y_arr[valid])
+        Circle((float(xi), float(yi)), radius=r)
+        for xi, yi in zip(x_arr[valid], y_arr[valid], strict=False)
     ]
     coll = PatchCollection(
         patches,

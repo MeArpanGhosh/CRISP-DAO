@@ -402,7 +402,7 @@ def test_psf_fit_inputs_background_and_grouper():
         }
     )
     kept_grp = prepare_fit_inputs(grp_tbl, (64, 64), fit_size=5, data=mask_img, grouping_radius=6.0)
-    kept_pairs = set(zip(np.round(kept_grp["x_0"], 3), np.round(kept_grp["y_0"], 3)))
+    kept_pairs = set(zip(np.round(kept_grp["x_0"], 3), np.round(kept_grp["y_0"], 3), strict=False))
     assert kept_pairs == {(20.5, 36.5), (21.5, 55.0), (50.0, 50.0)}
 
     # Background fallback must stay finite when cutout is mostly NaN

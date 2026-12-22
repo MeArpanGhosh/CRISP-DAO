@@ -391,7 +391,7 @@ def _match_daomag_to_allstar_with_rows(
     dists, indices = tree.query(cog_coords, distance_upper_bound=match_radius)
 
     best_by_als: dict[int, tuple[float, int]] = {}
-    for cog_i, (dist, als_i) in enumerate(zip(dists, indices)):
+    for cog_i, (dist, als_i) in enumerate(zip(dists, indices, strict=False)):
         if not np.isfinite(dist) or als_i >= len(als_coords):
             continue
         if not np.isfinite(cog_daomag_mags[cog_i]):
@@ -961,12 +961,12 @@ def run_aperture_correction(
             cog_offsets_arr = cog_ref_mags - mag_ap_cog
         cog_offsets_by_row = {
             int(row_idx): float(off)
-            for row_idx, off in zip(clean_idx, cog_offsets_arr)
+            for row_idx, off in zip(clean_idx, cog_offsets_arr, strict=False)
             if np.isfinite(off)
         }
         cog_pair_errs_by_row = {
             int(row_idx): float(ce)
-            for row_idx, ce in zip(clean_idx, cog_pair_errs)
+            for row_idx, ce in zip(clean_idx, cog_pair_errs, strict=False)
             if np.isfinite(ce) and ce >= 0.0
         }
     else:
@@ -1122,17 +1122,21 @@ def run_aperture_correction(
                     delta_m_psf_to_tot = float(delta_m_ap_psf + delta_m_phot_to_tot)
                     tie_offsets_by_row = {
                         int(row_idx): float(ap_m - als_m)
-                        for row_idx, ap_m, als_m in zip(matched_tie_rows, ap_matched, als_matched)
+                        for row_idx, ap_m, als_m in zip(
+                            matched_tie_rows, ap_matched, als_matched, strict=False
+                        )
                         if np.isfinite(ap_m - als_m)
                     }
                     shared_pair_errs = {
                         int(row_idx): float(rpe)
-                        for row_idx, rpe in zip(matched_tie_rows, matched_ref_pair_errs)
+                        for row_idx, rpe in zip(
+                            matched_tie_rows, matched_ref_pair_errs, strict=False
+                        )
                         if np.isfinite(rpe) and rpe >= 0.0
                     }
                     tie_pair_errs_by_row = {
                         int(row_idx): float(pe)
-                        for row_idx, pe in zip(matched_tie_rows, matched_pair_errs)
+                        for row_idx, pe in zip(matched_tie_rows, matched_pair_errs, strict=False)
                         if np.isfinite(pe) and pe >= 0.0
                     }
                     sigma_psf_to_tot = _estimate_total_tie_uncertainty(

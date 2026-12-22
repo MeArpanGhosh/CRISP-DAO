@@ -516,7 +516,7 @@ def build_oversampled_empirical(
     """Stack single-star subpixel drizzles into a normalized oversampled empirical ePSF."""
     accum = None
     weight = None
-    for img, p in zip(stars, fitted_params):
+    for img, p in zip(stars, fitted_params, strict=False):
         a, w = drizzle_single_star(img, p, size, oversampling)
         if accum is None:
             accum, weight = a, w
@@ -628,7 +628,7 @@ def classical_stack_psf(
 ) -> np.ndarray:
     """Build a detector-resolution empirical PSF seed using Fourier alignment."""
     aligned = []
-    for img, (dx, dy, bg) in zip(stars, centroids):
+    for img, (dx, dy, bg) in zip(stars, centroids, strict=False):
         recentered = fourier_shift_2d(np.asarray(img, dtype=float) - bg, -dy, -dx)
         recentered = np.clip(recentered, 0.0, None)
         flux = float(recentered.sum())
@@ -776,7 +776,7 @@ def build_prepixel_empirical_base(
         np.stack(
             [
                 (np.asarray(s, dtype=float) - float(p[3])) / max(float(p[0]), 1e-6)
-                for s, p in zip(usable_stars, fitted_params)
+                for s, p in zip(usable_stars, fitted_params, strict=False)
             ]
         ),
         dtype=torch.float32,
@@ -840,7 +840,7 @@ def train_spatially_conditioned_regularizer(
     dx_vals: list[float] = []
     dy_vals: list[float] = []
     det_targets: list[np.ndarray] = []
-    for star, p, (sx, sy) in zip(usable_stars, fitted_params, star_coords):
+    for star, p, (sx, sy) in zip(usable_stars, fitted_params, star_coords, strict=False):
         acc, wt = drizzle_single_star(star, p, size, oversampling)
         accums.append(acc)
         weights.append(wt)
@@ -971,7 +971,7 @@ def validation_loss(
     """Evaluate mean squared reduced fit residuals and successful fit count on held-out stars."""
     scores = []
     ny, nx = image_shape[0], image_shape[1]
-    for star, (x, y) in zip(stars, coords):
+    for star, (x, y) in zip(stars, coords, strict=False):
         if not np.all(np.isfinite(star)):
             continue
         local_psf = get_local_neural_psf(model, base_psf, float(x), float(y), nx, ny, device)
@@ -1060,7 +1060,7 @@ def build_neural_epsf(
 
     for it in range(iterations):
         fitted, usable_stars, usable_coords, measurements = [], [], [], []
-        for star, (x, y) in zip(train_arr, train_coords):
+        for star, (x, y) in zip(train_arr, train_coords, strict=False):
             if not np.all(np.isfinite(star)):
                 continue
             m = fit_reference_star(star, current, oversampling, gain, read_noise)
@@ -1101,7 +1101,7 @@ def build_neural_epsf(
 
         # Re-fit star subpixel shifts/fluxes against the refined pre-pixel base before training
         refit_params, refit_stars, refit_coords, refit_meas = [], [], [], []
-        for star, (x, y) in zip(usable_arr, usable_coords):
+        for star, (x, y) in zip(usable_arr, usable_coords, strict=False):
             m = fit_reference_star(star, base_for_this_iter, oversampling, gain, read_noise)
             m.x = float(x)
             m.y = float(y)
