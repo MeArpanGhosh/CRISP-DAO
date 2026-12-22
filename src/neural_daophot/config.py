@@ -100,6 +100,32 @@ class FindConfig:
             )
 
 
+def _resolve_sky_annulus_radii(
+    fwhm: float,
+    aperture_radius: float,
+    r_in_fwhm_mult: float,
+    r_in_offset: float,
+    r_out_fwhm_mult: float,
+    r_out_offset: float,
+) -> tuple[float, float]:
+    """Return validated inner and outer sky annulus radii in pixels."""
+    r_in_raw = float(r_in_fwhm_mult) * float(fwhm) + float(r_in_offset)
+    r_out_raw = float(r_out_fwhm_mult) * float(fwhm) + float(r_out_offset)
+    if not (math.isfinite(r_in_raw) and math.isfinite(r_out_raw)):
+        raise ValueError(f"Annulus radii must be finite; got r_in={r_in_raw}, r_out={r_out_raw}.")
+    configured_width = r_out_raw - r_in_raw
+    fallback_width = configured_width if configured_width > 0 else 9.0
+    r_in = max(r_in_raw, float(aperture_radius) + 1.0)
+    if r_in > r_in_raw or r_out_raw <= r_in:
+        r_out = max(r_out_raw, r_in + max(fallback_width, 4.0))
+    else:
+        r_out = r_out_raw
+    # Guarantee enough annulus area (>= 25 px^2) so local sky estimation never starves
+    min_r_out = math.sqrt(r_in * r_in + 25.0 / math.pi)
+    r_out = max(r_out, min_r_out)
+    return r_in, r_out
+
+
 @dataclass
 class PhotConfig:
     """Parameters for Task 2 (PHOT / daomag)."""
@@ -125,27 +151,14 @@ class PhotConfig:
 
     def resolve_annulus_radii(self, fwhm: float, aperture_radius: float) -> tuple[float, float]:
         """Return inner and outer sky annulus radii in pixels."""
-        r_in_raw = float(self.annulus_r_in_fwhm_mult) * float(fwhm) + float(
-            self.annulus_r_in_offset
+        return _resolve_sky_annulus_radii(
+            fwhm=fwhm,
+            aperture_radius=aperture_radius,
+            r_in_fwhm_mult=self.annulus_r_in_fwhm_mult,
+            r_in_offset=self.annulus_r_in_offset,
+            r_out_fwhm_mult=self.annulus_r_out_fwhm_mult,
+            r_out_offset=self.annulus_r_out_offset,
         )
-        r_out_raw = float(self.annulus_r_out_fwhm_mult) * float(fwhm) + float(
-            self.annulus_r_out_offset
-        )
-        if not (math.isfinite(r_in_raw) and math.isfinite(r_out_raw)):
-            raise ValueError(
-                f"Annulus radii must be finite; got r_in={r_in_raw}, r_out={r_out_raw}."
-            )
-        configured_width = r_out_raw - r_in_raw
-        fallback_width = configured_width if configured_width > 0 else 9.0
-        r_in = max(r_in_raw, aperture_radius + 1.0)
-        if r_in > r_in_raw or r_out_raw <= r_in:
-            r_out = max(r_out_raw, r_in + max(fallback_width, 4.0))
-        else:
-            r_out = r_out_raw
-        # Guarantee enough annulus area (>= 25 px^2) so local sky estimation never starves
-        min_r_out = math.sqrt(r_in * r_in + 25.0 / math.pi)
-        r_out = max(r_out, min_r_out)
-        return r_in, r_out
 
 
 @dataclass
@@ -228,7 +241,30 @@ class AllstarConfig:
     grouping_radius_fwhm_mult: float = 2.0
     fit_box_fwhm_mult: float = 2.5
     aperture_radius_fwhm_mult: float = 1.5
+    local_sky: bool = True
+    annulus_r_in_fwhm_mult: float = 4.0
+    annulus_r_in_offset: float = 1.0
+    annulus_r_out_fwhm_mult: float = 4.0
+    annulus_r_out_offset: float = 10.0
     zero_point: float = 25.0
+
+    def resolve_annulus_radii(
+        self, fwhm: float, aperture_radius: float | None = None
+    ) -> tuple[float, float]:
+        """Return inner and outer sky annulus radii in pixels for local sky estimation."""
+        clearance = (
+            float(aperture_radius)
+            if aperture_radius is not None
+            else float(self.aperture_radius_fwhm_mult) * float(fwhm)
+        )
+        return _resolve_sky_annulus_radii(
+            fwhm=fwhm,
+            aperture_radius=clearance,
+            r_in_fwhm_mult=self.annulus_r_in_fwhm_mult,
+            r_in_offset=self.annulus_r_in_offset,
+            r_out_fwhm_mult=self.annulus_r_out_fwhm_mult,
+            r_out_offset=self.annulus_r_out_offset,
+        )
 
     def __post_init__(self) -> None:
         if self.niters < 1:

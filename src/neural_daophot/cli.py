@@ -189,6 +189,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--allstar-niters", type=int, default=3, help="ALLSTAR subtraction cycles (default: 3)."
     )
     als_grp.add_argument(
+        "--no-local-sky",
+        action="store_false",
+        dest="local_sky",
+        default=True,
+        help="Disable per-star local sky estimation in ALLSTAR (use global sky only).",
+    )
+    als_grp.add_argument(
         "--aperture-correction",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -297,6 +304,12 @@ def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
     if stop_after in ("find", "pick", "psf") and args.aperture_correction is True:
         raise ValueError(f"--aperture-correction cannot be run with --stop-after {stop_after}.")
 
+    phot_cfg = PhotConfig(
+        aperture_fwhm_mult=args.aperture_fwhm_mult,
+        aperture_radius=args.aperture_radius,
+        zero_point=args.zero_point,
+    )
+
     return PipelineConfig(
         auto_params=AutoParamsConfig(
             threshold_sigma=args.threshold_sigma,
@@ -311,11 +324,7 @@ def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
             datamax_override=args.datamax,
         ),
         find=FindConfig(finder_type=args.finder),
-        phot=PhotConfig(
-            aperture_fwhm_mult=args.aperture_fwhm_mult,
-            aperture_radius=args.aperture_radius,
-            zero_point=args.zero_point,
-        ),
+        phot=phot_cfg,
         pick=PickConfig(
             max_stars=args.n_stars,
             stamp_size=args.stamp,
@@ -338,6 +347,11 @@ def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
         ),
         allstar=AllstarConfig(
             niters=args.allstar_niters,
+            local_sky=bool(getattr(args, "local_sky", True)),
+            annulus_r_in_fwhm_mult=phot_cfg.annulus_r_in_fwhm_mult,
+            annulus_r_in_offset=phot_cfg.annulus_r_in_offset,
+            annulus_r_out_fwhm_mult=phot_cfg.annulus_r_out_fwhm_mult,
+            annulus_r_out_offset=phot_cfg.annulus_r_out_offset,
             zero_point=args.zero_point,
         ),
         apcorr=ApcorrConfig(
@@ -590,6 +604,13 @@ def run_pipeline(fits_file: str, config: PipelineConfig) -> dict[str, Any]:
         fits_label=fits_label,
     )
     metadata["stage_counts"]["allstar"] = len(allstar_table)
+    r_in_allstar, r_out_allstar = config.allstar.resolve_annulus_radii(auto_params.fwhm)
+    metadata["allstar"] = {
+        "niters": config.allstar.niters,
+        "local_sky": config.allstar.local_sky,
+        "annulus_r_in_px": float(r_in_allstar),
+        "annulus_r_out_px": float(r_out_allstar),
+    }
 
     # Task 6: Curve-of-Growth & Aperture Correction
     if config.apcorr.enabled:
