@@ -1,10 +1,9 @@
 # CRISP-DAO
 
-> [!WARNING]
-> **WORK IN PROGRESS:** Development and validation of `tirspectools` are still actively ongoing. End-to-end verification on real observational TIRSPEC photometry and spectroscopy datasets is still in progress. Users should carefully inspect all intermediate products (`.List`, `.coo`, combined frames, wavelength solutions, and photometry logs) before using outputs for scientific analysis or publication.
-
-
 [![CI](https://github.com/MeArpanGhosh/CRISP-DAO/actions/workflows/ci.yml/badge.svg)](https://github.com/MeArpanGhosh/CRISP-DAO/actions/workflows/ci.yml)
+
+> [!WARNING]
+> **WORK IN PROGRESS:** Development and validation of **CRISP-DAO** (`neural-daophot`) are still actively ongoing. End-to-end verification on real observational FITS datasets is still in progress. Users should carefully inspect all intermediate products (`FIND`/`PHOT`/`PICK`/`PSF`/`ALLSTAR` CSV catalogs, neural ePSF diagnostic plots, curve-of-growth fits, residual FITS frames, and run metadata logs) before using outputs for scientific analysis or publication.
 
 **Coordinate-Regularized Iterative Stellar Photometry** (`neural-daophot`) — Automated, publication-grade stellar photometry mirroring the classic **IRAF DAOPHOT / Stetson** workflow, where the `PSF` task is powered by a **neural-regularized, spatially varying empirical ePSF**.
 
