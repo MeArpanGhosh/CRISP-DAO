@@ -13,6 +13,7 @@ jobs:
   lint-and-test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12"]
 
@@ -31,8 +32,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu ".[dev]"
 
+      - name: Log installed versions
+        run: python -c "import sys, numpy, scipy, astropy, photutils, torch; print('python:', sys.version.split()[0], '| numpy:', numpy.__version__, '| scipy:', scipy.__version__, '| astropy:', astropy.__version__, '| photutils:', photutils.__version__, '| torch:', torch.__version__)"
+
       - name: Run Ruff lint
         run: ruff check src tests scripts
 
       - name: Run pytest
-        run: pytest -v
+        run: pytest -v --tb=short

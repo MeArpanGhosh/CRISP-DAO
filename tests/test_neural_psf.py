@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
+from astropy.io import fits
 from astropy.nddata import NDData
 from astropy.table import Table
 from photutils.psf import GriddedPSFModel
 
+from neural_daophot.cli import main as cli_main
 from neural_daophot.config import ApcorrConfig, NeuralPSFConfig, PipelineConfig
 from neural_daophot.neural_epsf import (
     SpatialResidualPSF,
@@ -16,6 +21,7 @@ from neural_daophot.neural_epsf import (
     build_empirical_psf,
     build_neural_epsf,
     calculate_hfr,
+    center_psf,
     compute_parameter_covariance,
     configure_reproducibility,
     detector_psf_from_oversampled,
@@ -26,6 +32,7 @@ from neural_daophot.neural_epsf import (
     generate_synthetic_star,
     get_local_neural_psf,
     make_oversampled_moffat,
+    measure_psf_core_offset,
     oversampled_psf_to_photutils_epsf,
 )
 from neural_daophot.psf import (
@@ -229,6 +236,152 @@ def test_photutils_gridded_bridge_unbiased_flux_recovery():
     assert np.isclose(float(res["flux_fit"][0]), true_flux, rtol=5e-3)
     assert abs(float(res["x_fit"][0]) - (40.0 + dx)) < 0.02
     assert abs(float(res["y_fit"][0]) - (40.0 + dy)) < 0.02
+
+
+def test_neural_epsf_core_zero_centering_removes_astrometric_shift():
+    ppsf = pytest.importorskip("photutils.psf")
+    if not hasattr(ppsf, "PSFPhotometry") or not hasattr(ppsf, "SourceGrouper"):
+        pytest.skip("Photutils PSFPhotometry/SourceGrouper requires photutils >= 1.9")
+
+    stamp, ovs = 19, 3
+    core = make_oversampled_moffat(stamp, ovs, alpha=1.6, beta=3.0)
+    wing = fourier_shift_2d(
+        make_oversampled_moffat(stamp, ovs, alpha=2.4, beta=2.5),
+        dy=1.6 * ovs,
+        dx=1.3 * ovs,
+    )
+    raw_comatic = np.clip(core + 0.18 * wing, 0.0, None)
+    raw_comatic /= float(raw_comatic.sum())
+
+    centered_true = center_psf(raw_comatic, oversampling=ovs)
+    dy0, dx0 = measure_psf_core_offset(centered_true, oversampling=ovs)
+    assert np.hypot(dx0, dy0) < 0.05
+
+    # Deliberately bias neural base PSF by ~0.4 detector pixels before wrapping into Photutils
+    biased_base = fourier_shift_2d(centered_true, dy=0.42 * ovs, dx=-0.36 * ovs)
+    biased_base = np.clip(biased_base, 0.0, None)
+    biased_base /= float(biased_base.sum())
+    dy_b, dx_b = measure_psf_core_offset(biased_base, oversampling=ovs)
+    assert np.hypot(dx_b, dy_b) > 0.3
+
+    recentered = center_psf(biased_base, oversampling=ovs)
+    dy_c, dx_c = measure_psf_core_offset(recentered, oversampling=ovs)
+    assert np.hypot(dx_c, dy_c) < 0.08 * np.hypot(dx_b, dy_b)
+
+    zero_model = SpatialResidualPSF(channels=8)
+    shape = (120, 120)
+    rng = np.random.default_rng(202)
+    img = rng.normal(50.0, 2.0, size=shape)
+    true_stars = [
+        (32.23, 35.71, 24000.0),
+        (86.64, 38.18, 22000.0),
+        (34.81, 88.42, 26000.0),
+        (88.12, 84.55, 25000.0),
+    ]
+    half = stamp // 2
+    for xc, yc, flx in true_stars:
+        xi, yi = int(round(xc)), int(round(yc))
+        det = detector_psf_from_oversampled(centered_true, xc - xi, yc - yi, (stamp, stamp), ovs)
+        img[yi - half : yi + half + 1, xi - half : xi + half + 1] += flx * det
+
+    for is_static in (False, True):
+        psf_model = build_photutils_psf_model(
+            biased_base,
+            zero_model,
+            shape,
+            oversampling=ovs,
+            grid_size=3,
+            static_psf=is_static,
+        )
+        phot = ppsf.PSFPhotometry(
+            psf_model,
+            (9, 9),
+            grouper=build_safe_source_grouper(8.0),
+            progress_bar=False,
+        )
+        init = Table(
+            {
+                "x_0": [round(s[0]) for s in true_stars],
+                "y_0": [round(s[1]) for s in true_stars],
+                "flux_init": [s[2] for s in true_stars],
+            }
+        )
+        res = phot(img - 50.0, init_params=init)
+        x_col = "x_fit" if "x_fit" in res.colnames else "xcenter"
+        y_col = "y_fit" if "y_fit" in res.colnames else "ycenter"
+        dx_fits = np.asarray(res[x_col], dtype=float) - np.array([s[0] for s in true_stars])
+        dy_fits = np.asarray(res[y_col], dtype=float) - np.array([s[1] for s in true_stars])
+        assert np.all(np.abs(dx_fits) < 0.05)
+        assert np.all(np.abs(dy_fits) < 0.05)
+        assert abs(float(np.mean(dx_fits))) < 0.03
+        assert abs(float(np.mean(dy_fits))) < 0.03
+
+
+def test_cli_skip_psf_full_fit_runs_allstar_without_psf_csv(tmp_path: Path):
+    shape = (180, 180)
+    sky, readnoise, gain = 50.0, 2.5, 1.5
+    stamp, ovs = 15, 2
+    half = stamp // 2
+    psf_over = make_oversampled_moffat(stamp, ovs, alpha=1.9, beta=3.0)
+    expected = np.full(shape, sky, dtype=np.float64)
+    stars = [
+        (36.3, 38.7, 30000.0),
+        (92.6, 36.2, 28000.0),
+        (144.4, 42.1, 32000.0),
+        (38.8, 94.4, 26000.0),
+        (142.2, 98.8, 34000.0),
+        (40.1, 145.6, 29000.0),
+        (96.5, 144.3, 31000.0),
+        (145.8, 142.9, 27000.0),
+    ]
+    for xc, yc, flx in stars:
+        xi, yi = int(round(xc)), int(round(yc))
+        det = detector_psf_from_oversampled(psf_over, xc - xi, yc - yi, (stamp, stamp), ovs)
+        expected[yi - half : yi + half + 1, xi - half : xi + half + 1] += flx * det
+
+    rng = np.random.default_rng(707)
+    data = rng.poisson(np.clip(expected, 0.1, None) * gain) / gain
+    data = (data + rng.normal(0.0, readnoise, size=shape)).astype(np.float32)
+
+    fits_path = tmp_path / "skip_psf_fit.fits"
+    hdu = fits.PrimaryHDU(data=data)
+    hdu.header["GAIN"] = gain
+    hdu.header["READNOIS"] = readnoise
+    hdu.writeto(fits_path)
+
+    rc = cli_main(
+        [
+            str(fits_path),
+            "--stamp",
+            str(stamp),
+            "--oversampling",
+            str(ovs),
+            "--iterations",
+            "1",
+            "--epochs",
+            "15",
+            "--channels",
+            "8",
+            "--device",
+            "cpu",
+            "--skip-psf-full-fit",
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+
+    base = tmp_path / "skip_psf_fit"
+    assert not Path(f"{base}_psf_photometry.csv").exists()
+    assert Path(f"{base}_neural_epsf.npy").is_file()
+    assert Path(f"{base}_allstar_photometry.csv").is_file()
+
+    als_tbl = Table.read(f"{base}_allstar_photometry.csv", format="csv")
+    assert len(als_tbl) >= len(stars)
+    assert bool(np.all(np.isfinite(als_tbl["mag_inst"])))
+
+    meta = json.loads(Path(f"{base}_run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["neural_epsf"]["fit_all_sources"] is False
+    assert meta["stage_counts"]["psf"] == 0
 
 
 def test_trained_neural_epsf_multiphase_flux_recovery():

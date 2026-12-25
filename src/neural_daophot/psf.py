@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,10 +28,12 @@ from neural_daophot.neural_epsf import (
     NoValidatedPSFError,
     SpatialResidualPSF,
     build_neural_epsf,
+    center_psf,
     configure_reproducibility,
     fourier_shift_2d,
     get_local_neural_psf,
     make_oversampled_moffat,
+    measure_psf_core_offset,
     oversampled_psf_to_photutils_epsf,
     resolve_torch_device,
 )
@@ -271,14 +274,49 @@ def prepare_fit_inputs(
     stage_name: str = "PSF",
     data: np.ndarray | None = None,
     grouping_radius: float | None = None,
+    min_fit_snr: float | None = 1.0,
 ) -> Table:
-    """Filter edge/masked/underdetermined sources and prepare initial guesses from daomag."""
+    """Filter invalid/low-SNR, edge, and underdetermined sources into initial fit guesses."""
+    if len(daomag_table) == 0:
+        return Table(
+            {
+                "x_0": np.array([], dtype=float),
+                "y_0": np.array([], dtype=float),
+                "flux_0": np.array([], dtype=float),
+            }
+        )
+
     height, width = image_shape
     edge_margin = fit_size // 2 + 1
     xs = np.asarray(daomag_table["xcenter"], dtype=float)
     ys = np.asarray(daomag_table["ycenter"], dtype=float)
+
+    phot_ok = np.ones(len(daomag_table), dtype=bool)
+    raw_flux_col = (
+        "aperture_sum_bkgsub"
+        if "aperture_sum_bkgsub" in daomag_table.colnames
+        else ("flux" if "flux" in daomag_table.colnames else None)
+    )
+    if raw_flux_col is not None:
+        raw_flux_all = np.asarray(daomag_table[raw_flux_col], dtype=float)
+        phot_ok &= np.isfinite(raw_flux_all) & (raw_flux_all > 0.0)
+    if "mag_inst" in daomag_table.colnames:
+        phot_ok &= np.isfinite(np.asarray(daomag_table["mag_inst"], dtype=float))
+    if "snr" in daomag_table.colnames and min_fit_snr is not None and float(min_fit_snr) > 0.0:
+        snr_all = np.asarray(daomag_table["snr"], dtype=float)
+        phot_ok &= np.isfinite(snr_all) & (snr_all >= float(min_fit_snr))
+    n_phot_rejected = int(np.sum(~phot_ok))
+    if n_phot_rejected > 0:
+        logger.info(
+            "%s: pre-filtered %d invalid/negative-flux/low-SNR PHOT source(s) (min_fit_snr=%s).",
+            stage_name,
+            n_phot_rejected,
+            min_fit_snr,
+        )
+
     valid_mask = (
-        np.isfinite(xs)
+        phot_ok
+        & np.isfinite(xs)
         & np.isfinite(ys)
         & (xs > edge_margin)
         & (xs < width - edge_margin)
@@ -337,7 +375,7 @@ def prepare_fit_inputs(
                         3 * k,
                     )
                     valid_mask[surv_idx[members]] = False
-    n_excluded = int(np.sum(~valid_mask))
+    n_excluded = int(np.sum(phot_ok & ~valid_mask))
     if n_excluded > 0:
         logger.info(
             "%s: excluding %d edge/masked source(s) within %d px of frame boundary.",
@@ -386,8 +424,36 @@ def build_static_photutils_model(epsf_data: np.ndarray, oversampling: int):
     )
 
 
-def build_safe_source_grouper(grouping_radius: float):
-    """Build O(N log N) sparse SourceGrouper avoiding dense N^2 pairwise clustering."""
+def _split_oversized_component(
+    coords: np.ndarray,
+    members: np.ndarray,
+    cap: int,
+) -> list[np.ndarray]:
+    """Recursively bisect an oversized group along its PCA major axis until all <= `cap`."""
+    if len(members) <= cap:
+        return [members]
+
+    pts = np.asarray(coords[members], dtype=np.float64)
+    centered = pts - np.mean(pts, axis=0, keepdims=True)
+    if float(np.ptp(centered[:, 0])) < 1e-12 and float(np.ptp(centered[:, 1])) < 1e-12:
+        return [members[start : start + cap] for start in range(0, len(members), cap)]
+
+    cov = centered.T @ centered
+    _, eigvecs = np.linalg.eigh(cov)
+    major = eigvecs[:, 1]
+    minor = eigvecs[:, 0]
+    proj_major = centered @ major
+    proj_minor = centered @ minor
+    order = np.lexsort((members, proj_minor, proj_major))
+    ordered = members[order]
+    mid = len(ordered) // 2
+    return _split_oversized_component(coords, ordered[:mid], cap) + _split_oversized_component(
+        coords, ordered[mid:], cap
+    )
+
+
+def build_safe_source_grouper(grouping_radius: float, max_group_size: int | None = None):
+    """Build O(N log N) sparse SourceGrouper with optional PCA bisection cap on group size."""
 
     class _CompatSourceGrouper(ppsf.SourceGrouper):
         def __call__(self, x, y):
@@ -402,9 +468,98 @@ def build_safe_source_grouper(grouping_radius: float):
                 return np.array([1], dtype=int)
             coords = np.column_stack([x_arr, y_arr])
             labels = _connected_components_within_radius(coords, float(self.min_separation))
+            if max_group_size is not None and int(max_group_size) >= 1:
+                cap = int(max_group_size)
+                counts = np.bincount(labels)
+                if np.any(counts > cap):
+                    new_labels = np.full(n, -1, dtype=int)
+                    next_gid = 0
+                    for cid in np.unique(labels):
+                        members = np.flatnonzero(labels == cid)
+                        if len(members) <= cap:
+                            new_labels[members] = next_gid
+                            next_gid += 1
+                            continue
+                        for sub in _split_oversized_component(coords, members, cap):
+                            new_labels[sub] = next_gid
+                            next_gid += 1
+                    labels = new_labels
             return np.asarray(labels + 1, dtype=int)
 
     return _CompatSourceGrouper(min_separation=float(grouping_radius))
+
+
+def assign_bounded_group_ids(
+    init_tbl: Table,
+    grouper: Any,
+    *,
+    stage_label: str,
+    max_group_size: int | None = None,
+    fitter_maxiters: int | None = None,
+) -> Table:
+    """Compute bounded `group_id`s on `init_tbl` and log group size summary before fitting."""
+    out = init_tbl.copy()
+    if len(out) == 0:
+        out["group_id"] = np.array([], dtype=int)
+        return out
+    x_col = next((c for c in ("x_init", "x_0", "xcenter") if c in out.colnames), None)
+    y_col = next((c for c in ("y_init", "y_0", "ycenter") if c in out.colnames), None)
+    if x_col is None or y_col is None:
+        return out
+    group_ids = np.asarray(grouper(out[x_col], out[y_col]), dtype=int)
+    out["group_id"] = group_ids
+    g_sizes = np.bincount(group_ids)[1:]
+    n_groups = int(np.unique(group_ids).size)
+    obs_max = int(np.max(g_sizes)) if g_sizes.size > 0 else 0
+    obs_p95 = float(np.percentile(g_sizes, 95)) if g_sizes.size > 0 else 0.0
+    logger.info(
+        "%s: fitting %d source(s) across %d group(s) "
+        "(max=%d, p95=%.1f, cap=%s, fitter_maxiters=%s).",
+        stage_label,
+        len(out),
+        n_groups,
+        obs_max,
+        obs_p95,
+        max_group_size,
+        fitter_maxiters,
+    )
+    return out
+
+
+def build_psf_photometry_fitter(
+    psf_model: Any,
+    fitshape: tuple[int, int],
+    grouper: Any,
+    aperture_radius: float,
+    stamp_size: int,
+    *,
+    xy_bounds: float | None = None,
+    max_group_size: int | None = None,
+    fitter_maxiters: int | None = None,
+    psf_photometry_cls: Any | None = None,
+) -> Any:
+    """Instantiate Photutils `PSFPhotometry` compatibly across 1.9 / 2.x / 3.x."""
+    target_cls = psf_photometry_cls if psf_photometry_cls is not None else ppsf.PSFPhotometry
+    sig_params = inspect.signature(target_cls).parameters
+    kwargs: dict[str, Any] = {
+        "psf_model": psf_model,
+        "fit_shape": fitshape,
+        "finder": None,
+        "grouper": grouper,
+    }
+    if "aperture_radius" in sig_params:
+        kwargs["aperture_radius"] = float(aperture_radius)
+    if "progress_bar" in sig_params:
+        kwargs["progress_bar"] = False
+    if "sub_shape" in sig_params:
+        kwargs["sub_shape"] = (int(stamp_size), int(stamp_size))
+    if "xy_bounds" in sig_params and xy_bounds is not None:
+        kwargs["xy_bounds"] = float(xy_bounds)
+    if "fitter_maxiters" in sig_params and fitter_maxiters is not None:
+        kwargs["fitter_maxiters"] = int(fitter_maxiters)
+    if "group_warning_threshold" in sig_params and max_group_size is not None:
+        kwargs["group_warning_threshold"] = max(25, int(max_group_size))
+    return target_cls(**kwargs)
 
 
 def _sinc_upsample_for_photutils(psf_1x: np.ndarray, bridge_ovs: int = 5) -> np.ndarray:
@@ -439,10 +594,21 @@ def build_photutils_psf_model(
             return _sinc_upsample_for_photutils(over_arr, bridge_ovs=bridge_ovs)
         return oversampled_psf_to_photutils_epsf(over_arr, bridge_ovs)
 
+    def _center_local(over_arr: np.ndarray) -> tuple[np.ndarray, float]:
+        if int(oversampling) <= 1:
+            sx, sy = measure_psf_core_offset(over_arr, oversampling=1)
+            centered = center_psf(over_arr, oversampling=1)
+            return centered, float(math.hypot(sx, sy))
+        sx, sy = measure_psf_core_offset(over_arr, oversampling=bridge_ovs)
+        centered = center_psf(over_arr, oversampling=bridge_ovs)
+        return centered, float(math.hypot(sx, sy)) / float(bridge_ovs)
+
     if static_psf:
         central = get_local_neural_psf(
             best_model, best_base_psf, nx / 2.0, ny / 2.0, nx, ny, device=device
         )
+        central, det_shift = _center_local(central)
+        logger.info("Static neural ePSF core zero-centered (shift=%.4f px).", det_shift)
         return build_static_photutils_model(_to_epsf(central), bridge_ovs)
 
     n_grid = max(int(grid_size), 2)
@@ -451,13 +617,23 @@ def build_photutils_psf_model(
 
     grid_xypos = []
     epsf_stack = []
+    max_det_shift = 0.0
     for gy in y_nodes:
         for gx in x_nodes:
             local_over = get_local_neural_psf(
                 best_model, best_base_psf, float(gx), float(gy), nx, ny, device=device
             )
+            local_over, det_shift = _center_local(local_over)
+            max_det_shift = max(max_det_shift, det_shift)
             epsf_stack.append(_to_epsf(local_over))
             grid_xypos.append((float(gx), float(gy)))
+
+    logger.info(
+        "Gridded neural ePSF (%dx%d) core zero-centered (max core shift=%.4f px).",
+        n_grid,
+        n_grid,
+        max_det_shift,
+    )
 
     nddata = NDData(
         data=np.asarray(epsf_stack, dtype=np.float64),
@@ -704,30 +880,46 @@ def _run_single_pass_photutils(
     fit_size: int,
     aperture_radius: float,
     stamp_size: int,
+    fwhm: float = 3.0,
+    max_group_size: int = 8,
+    fitter_maxiters: int = 60,
 ) -> tuple[Table, np.ndarray | None]:
     """Run single-pass PSF photometry and return results plus joint residual image."""
     fitshape = (fit_size, fit_size)
     nan_mask = ~np.isfinite(image_sub)
     has_nans = bool(np.any(nan_mask))
     if hasattr(ppsf, "PSFPhotometry") and hasattr(ppsf, "SourceGrouper"):
-        grouper = build_safe_source_grouper(grouping_radius)
-        runner = ppsf.PSFPhotometry(
+        grouper = build_safe_source_grouper(grouping_radius, max_group_size=max_group_size)
+        xy_bound = max(2.0, 0.75 * float(fwhm))
+        runner = build_psf_photometry_fitter(
             psf_model=psf_model,
-            fit_shape=fitshape,
-            finder=None,
+            fitshape=fitshape,
             grouper=grouper,
-            aperture_radius=float(aperture_radius),
-            progress_bar=False,
+            aperture_radius=aperture_radius,
+            stamp_size=stamp_size,
+            xy_bounds=xy_bound,
+            max_group_size=max_group_size,
+            fitter_maxiters=fitter_maxiters,
         )
         modern_init = init_guesses.copy()
         if "flux_0" in modern_init.colnames and "flux_init" not in modern_init.colnames:
             modern_init.rename_column("flux_0", "flux_init")
+        modern_init = assign_bounded_group_ids(
+            modern_init,
+            grouper,
+            stage_label="PSF",
+            max_group_size=max_group_size,
+            fitter_maxiters=fitter_maxiters,
+        )
+        t0 = time.perf_counter()
         res = runner(
             image_sub,
             mask=nan_mask if has_nans else None,
             error=error_map,
             init_params=modern_init,
         )
+        elapsed = time.perf_counter() - t0
+        logger.info("PSF: PSFPhotometry completed in %.2fs (%d source(s)).", elapsed, len(res))
         resid_dim = resolve_residual_box_size(psf_model, stamp_size, fit_size)
         raw_residual = runner.make_residual_image(image_sub, psf_shape=(resid_dim, resid_dim))
         residual_image = build_accepted_residual_image(
@@ -991,51 +1183,59 @@ def run_psf(
         device=device,
     )
 
-    fit_size = resolve_fit_box_size(auto_params.fwhm, mult=cfg.fit_box_fwhm_mult)
-    grouping_radius = cfg.grouping_radius_fwhm_mult * float(auto_params.fwhm)
-    init_guesses = prepare_fit_inputs(
-        daomag_table,
-        data.shape,
-        fit_size,
-        stage_name="PSF",
-        data=data,
-        grouping_radius=grouping_radius,
-    )
-    error_map = build_pixel_error_map(data, auto_params)
+    psf_table = Table()
+    for col in PSF_CSV_COLUMNS + ["flux_fit", "flux_err"]:
+        psf_table[col] = np.array([], dtype=float)
 
-    if len(init_guesses) == 0:
-        psf_table = Table()
-        for col in PSF_CSV_COLUMNS + ["flux_fit", "flux_err"]:
-            psf_table[col] = np.array([], dtype=float)
-    else:
-        raw_res, psf_residual = _run_single_pass_photutils(
-            image_sub=data - auto_params.sky,
-            error_map=error_map,
-            psf_model=psf_model,
-            init_guesses=init_guesses,
-            grouping_radius=cfg.grouping_radius_fwhm_mult * auto_params.fwhm,
-            fit_size=fit_size,
-            aperture_radius=max(1.0, 1.5 * auto_params.fwhm),
-            stamp_size=stamp_size,
-        )
-        psf_table = normalize_photutils_result_columns(raw_res)
-        psf_table = populate_psf_catalog_metrics(
-            psf_table,
+    if cfg.fit_all_sources:
+        fit_size = resolve_fit_box_size(auto_params.fwhm, mult=cfg.fit_box_fwhm_mult)
+        grouping_radius = cfg.grouping_radius_fwhm_mult * float(auto_params.fwhm)
+        init_guesses = prepare_fit_inputs(
+            daomag_table,
+            data.shape,
+            fit_size,
+            stage_name="PSF",
             data=data,
-            psf_model=psf_model,
-            auto_params=auto_params,
-            fit_size=fit_size,
-            zero_point=cfg.zero_point,
-            residual_image=psf_residual,
+            grouping_radius=grouping_radius,
+            min_fit_snr=cfg.min_fit_snr,
         )
+        error_map = build_pixel_error_map(data, auto_params)
+
+        if len(init_guesses) > 0:
+            raw_res, psf_residual = _run_single_pass_photutils(
+                image_sub=data - auto_params.sky,
+                error_map=error_map,
+                psf_model=psf_model,
+                init_guesses=init_guesses,
+                grouping_radius=cfg.grouping_radius_fwhm_mult * auto_params.fwhm,
+                fit_size=fit_size,
+                aperture_radius=max(1.0, 1.5 * auto_params.fwhm),
+                stamp_size=stamp_size,
+                fwhm=auto_params.fwhm,
+                max_group_size=cfg.max_group_size,
+                fitter_maxiters=cfg.fitter_maxiters,
+            )
+            psf_table = normalize_photutils_result_columns(raw_res)
+            psf_table = populate_psf_catalog_metrics(
+                psf_table,
+                data=data,
+                psf_model=psf_model,
+                auto_params=auto_params,
+                fit_size=fit_size,
+                zero_point=cfg.zero_point,
+                residual_image=psf_residual,
+            )
+    else:
+        logger.info("PSF: skipping single-pass full-field PSFPhotometry (--skip-psf-full-fit).")
 
     if output_base is not None:
-        save_table_csv(
-            psf_table,
-            f"{output_base}_psf_photometry.csv",
-            columns=PSF_CSV_COLUMNS,
-            label="PSF photometry results",
-        )
+        if cfg.fit_all_sources:
+            save_table_csv(
+                psf_table,
+                f"{output_base}_psf_photometry.csv",
+                columns=PSF_CSV_COLUMNS,
+                label="PSF photometry results",
+            )
         epsf_npy_path = Path(f"{output_base}_neural_epsf.npy")
         np.save(epsf_npy_path, best_central_psf)
         print(f"Neural ePSF array saved to {epsf_npy_path}")
@@ -1072,12 +1272,13 @@ def run_psf(
             out_path=f"{output_base}_neural_epsf_diagnostic.png",
             variance_map=variance_map,
         )
-        plot_psf_results(
-            data=data,
-            psf_table=psf_table,
-            fwhm=auto_params.fwhm,
-            out_path=f"{output_base}_psf_photometry_results.png",
-        )
+        if cfg.fit_all_sources:
+            plot_psf_results(
+                data=data,
+                psf_table=psf_table,
+                fwhm=auto_params.fwhm,
+                out_path=f"{output_base}_psf_photometry_results.png",
+            )
 
     return PSFResult(
         psf_table=psf_table,

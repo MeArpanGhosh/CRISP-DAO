@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import warnings
 
 import astropy.units as u
 import numpy as np
@@ -12,7 +14,11 @@ from astropy.table import Table
 from astropy.wcs import WCS
 from scipy.optimize import linear_sum_assignment
 
-from neural_daophot.auto_params import characterize_image
+from neural_daophot.auto_params import (
+    _background2d_interp_kwargs,
+    characterize_image,
+    estimate_smooth_background_2d,
+)
 from neural_daophot.cli import main as cli_main
 from neural_daophot.config import AutoParamsConfig, FindConfig
 from neural_daophot.find import FIND_CSV_COLUMNS, run_find
@@ -861,3 +867,183 @@ def test_find_csv_schema_saturation_filter_and_stop_after(tmp_path):
         "roundlo": -0.4,
         "roundhi": 0.4,
     }
+
+
+def test_build_star_finder_photutils_2x_and_3x_adapters():
+    from neural_daophot.auto_params import build_star_finder
+
+    captured: dict[str, object] = {}
+
+    class _MockFinder2x:
+        def __init__(
+            self,
+            threshold,
+            fwhm,
+            sharplo=0.5,
+            sharphi=2.0,
+            roundlo=0.0,
+            roundhi=0.2,
+            minsep_fwhm=2.5,
+            peakmax=None,
+            brightest=None,
+        ):
+            captured["2x"] = {
+                "threshold": threshold,
+                "fwhm": fwhm,
+                "sharplo": sharplo,
+                "sharphi": sharphi,
+                "roundlo": roundlo,
+                "roundhi": roundhi,
+                "minsep_fwhm": minsep_fwhm,
+                "peakmax": peakmax,
+                "brightest": brightest,
+            }
+
+    class _MockFinder3x:
+        def __init__(
+            self,
+            threshold,
+            fwhm,
+            sharpness_range=(0.2, 2.0),
+            roundness_range=(-1.0, 1.0),
+            min_separation=0.0,
+            peak_max=None,
+            n_brightest=None,
+        ):
+            captured["3x"] = {
+                "threshold": threshold,
+                "fwhm": fwhm,
+                "sharpness_range": sharpness_range,
+                "roundness_range": roundness_range,
+                "min_separation": min_separation,
+                "peak_max": peak_max,
+                "n_brightest": n_brightest,
+            }
+
+    build_star_finder(
+        "iraf",
+        fwhm=3.0,
+        threshold=10.0,
+        sharplo=0.15,
+        sharphi=2.5,
+        roundlo=-1.0,
+        roundhi=1.0,
+        min_separation=2.25,
+        peak_max=50000.0,
+        n_brightest=25,
+        finder_cls=_MockFinder2x,
+    )
+    build_star_finder(
+        "iraf",
+        fwhm=3.0,
+        threshold=10.0,
+        sharplo=0.15,
+        sharphi=2.5,
+        roundlo=-1.0,
+        roundhi=1.0,
+        min_separation=2.25,
+        peak_max=50000.0,
+        n_brightest=25,
+        finder_cls=_MockFinder3x,
+    )
+
+    assert captured["2x"] == {
+        "threshold": 10.0,
+        "fwhm": 3.0,
+        "sharplo": 0.15,
+        "sharphi": 2.5,
+        "roundlo": -1.0,
+        "roundhi": 1.0,
+        "minsep_fwhm": 0.75,
+        "peakmax": 50000.0,
+        "brightest": 25,
+    }
+    assert captured["3x"] == {
+        "threshold": 10.0,
+        "fwhm": 3.0,
+        "sharpness_range": (0.15, 2.5),
+        "roundness_range": (-1.0, 1.0),
+        "min_separation": 2.25,
+        "peak_max": 50000.0,
+        "n_brightest": 25,
+    }
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("error")
+        real_iraf = build_star_finder("iraf", fwhm=3.0, threshold=10.0, min_separation=2.25)
+        real_dao = build_star_finder("dao", fwhm=3.0, threshold=10.0, min_separation=0.0)
+    assert len(caught) == 0
+    assert float(real_iraf.min_separation) == 2.25
+    assert float(real_dao.min_separation) == 0.0
+
+
+def test_find_on_sloped_negative_sky_and_cli_min_sep(tmp_path):
+    shape = (160, 160)
+    fwhm = 3.0
+    sigma_psf = fwhm / 2.354820045
+    yy, xx = np.mgrid[: shape[0], : shape[1]]
+    rng = np.random.default_rng(42)
+
+    # Strong sloped background (-80 .. +80 ADU) + noise + stars including faint negative-half source
+    img = 500.0 + 1.0 * (yy - 79.5) + rng.normal(0.0, 2.0, size=shape)
+    bright_stars = [(40.0, 125.0, 12000.0), (110.0, 130.0, 12000.0), (115.0, 45.0, 12000.0)]
+    faint_neg_star = (42.0, 28.0, 380.0)  # local peak ~ 37 ADU sitting at sky ~ 448 (< 500!)
+    for xc, yc, flux in [*bright_stars, faint_neg_star]:
+        psf = np.exp(-((xx - xc) ** 2 + (yy - yc) ** 2) / (2.0 * sigma_psf**2))
+        img += flux * (psf / np.sum(psf))
+
+    ap = characterize_image(img, config=AutoParamsConfig(saturation=65000.0))
+    res_local = run_find(img, auto_params=ap, config=FindConfig(local_sky=True))
+    res_global = run_find(img, auto_params=ap, config=FindConfig(local_sky=False))
+
+    d_local = np.hypot(
+        np.asarray(res_local["xcenter"], dtype=float) - faint_neg_star[0],
+        np.asarray(res_local["ycenter"], dtype=float) - faint_neg_star[1],
+    )
+    assert np.min(d_local) < 0.6
+
+    if len(res_global) > 0:
+        d_global = np.hypot(
+            np.asarray(res_global["xcenter"], dtype=float) - faint_neg_star[0],
+            np.asarray(res_global["ycenter"], dtype=float) - faint_neg_star[1],
+        )
+        assert np.min(d_global) > 5.0
+
+    fits_path = tmp_path / "sloped_find.fits"
+    fits.writeto(fits_path, img.astype(np.float32), overwrite=True)
+    rc = cli_main([str(fits_path), "--stop-after", "find", "--min-separation-fwhm", "0.5"])
+    assert rc == 0
+    meta = json.loads((tmp_path / "sloped_find_run_metadata.json").read_text(encoding="utf-8"))
+    assert meta["find"]["min_separation_fwhm"] == 0.5
+    assert np.isclose(
+        meta["find"]["min_separation_px"],
+        0.5 * meta["auto_params"]["fwhm"],
+    )
+
+
+def test_background2d_interpolator_compat_and_zero_warnings():
+    class _BgWithInterpolator:
+        def __init__(self, data, box_size, *, interpolator=None):
+            self.data = data
+
+    class _Bg4xWithoutInterpolator:
+        def __init__(self, data, box_size):
+            self.data = data
+
+    kw_2x = _background2d_interp_kwargs(_BgWithInterpolator, photutils_version="2.3.0")
+    assert "interpolator" in kw_2x
+    assert kw_2x["interpolator"].order == 1
+
+    assert _background2d_interp_kwargs(_BgWithInterpolator, photutils_version="3.0.0") == {}
+    assert _background2d_interp_kwargs(_BgWithInterpolator, photutils_version="3.1.0") == {}
+    assert _background2d_interp_kwargs(_Bg4xWithoutInterpolator, photutils_version="2.3.0") == {}
+
+    yy, xx = np.mgrid[:96, :96]
+    grad = 120.0 + 0.4 * xx + 0.25 * yy
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("error")
+        mesh = estimate_smooth_background_2d(grad, fwhm=3.0)
+    assert len(caught) == 0
+    assert isinstance(mesh, np.ndarray)
+    assert mesh.shape == grad.shape
+    assert np.all(np.isfinite(mesh))

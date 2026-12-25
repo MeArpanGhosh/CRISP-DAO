@@ -119,6 +119,15 @@ def build_parser() -> argparse.ArgumentParser:
     det.add_argument(
         "--finder", choices=VALID_FINDERS, default="iraf", help="Star finder algorithm."
     )
+    det.add_argument(
+        "--min-separation-fwhm",
+        type=float,
+        default=0.75,
+        help=(
+            "Minimum separation between detected peaks in units of FWHM for FIND and "
+            "ALLSTAR residual detection (default: 0.75; 0 disables separation filtering)."
+        ),
+    )
 
     # PHOT / daomag
     phot_grp = parser.add_argument_group("PHOT / daomag aperture photometry")
@@ -182,6 +191,30 @@ def build_parser() -> argparse.ArgumentParser:
     psf_grp.add_argument(
         "--seed", type=int, default=42, help="Random seed for deterministic execution."
     )
+    psf_grp.add_argument(
+        "--max-group-size",
+        type=int,
+        default=8,
+        help=(
+            "Maximum simultaneous sources per PSF/ALLSTAR fitting group before spatial "
+            "splitting (default: 8)."
+        ),
+    )
+    psf_grp.add_argument(
+        "--fitter-maxiters",
+        type=int,
+        default=60,
+        help="Maximum optimizer iterations per PSF/ALLSTAR group fit (default: 60).",
+    )
+    psf_grp.add_argument(
+        "--skip-psf-full-fit",
+        action="store_true",
+        default=False,
+        help=(
+            "Skip single-pass full-catalog PSF photometry in Task 4 when running full pipeline "
+            "through ALLSTAR."
+        ),
+    )
 
     # ALLSTAR & APCORR
     als_grp = parser.add_argument_group("ALLSTAR & Aperture Correction (CoG)")
@@ -193,7 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         dest="local_sky",
         default=True,
-        help="Disable per-star local sky estimation in ALLSTAR (use global sky only).",
+        help="Disable smooth/local sky estimation in FIND and ALLSTAR (use global sky only).",
     )
     als_grp.add_argument(
         "--aperture-correction",
@@ -310,6 +343,12 @@ def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
         zero_point=args.zero_point,
     )
 
+    local_sky_enabled = bool(getattr(args, "local_sky", True))
+    min_sep_fwhm = float(getattr(args, "min_separation_fwhm", 0.75))
+    max_group_size = int(getattr(args, "max_group_size", 8))
+    fitter_maxiters = int(getattr(args, "fitter_maxiters", 60))
+    fit_all_psf_sources = not bool(getattr(args, "skip_psf_full_fit", False))
+
     return PipelineConfig(
         auto_params=AutoParamsConfig(
             threshold_sigma=args.threshold_sigma,
@@ -323,7 +362,11 @@ def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
             datamin_override=args.datamin,
             datamax_override=args.datamax,
         ),
-        find=FindConfig(finder_type=args.finder),
+        find=FindConfig(
+            finder_type=args.finder,
+            min_separation_fwhm=min_sep_fwhm,
+            local_sky=local_sky_enabled,
+        ),
         phot=phot_cfg,
         pick=PickConfig(
             max_stars=args.n_stars,
@@ -343,11 +386,18 @@ def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
             static_psf=args.static_psf,
             device=args.device,
             seed=args.seed,
+            max_group_size=max_group_size,
+            fitter_maxiters=fitter_maxiters,
+            fit_all_sources=fit_all_psf_sources,
             zero_point=args.zero_point,
         ),
         allstar=AllstarConfig(
             niters=args.allstar_niters,
-            local_sky=bool(getattr(args, "local_sky", True)),
+            local_sky=local_sky_enabled,
+            min_separation_fwhm=min_sep_fwhm,
+            finder_type=args.finder,
+            max_group_size=max_group_size,
+            fitter_maxiters=fitter_maxiters,
             annulus_r_in_fwhm_mult=phot_cfg.annulus_r_in_fwhm_mult,
             annulus_r_in_offset=phot_cfg.annulus_r_in_offset,
             annulus_r_out_fwhm_mult=phot_cfg.annulus_r_out_fwhm_mult,
@@ -494,6 +544,12 @@ def run_pipeline(fits_file: str, config: PipelineConfig) -> dict[str, Any]:
         fits_label=fits_label,
     )
     metadata["stage_counts"]["find"] = len(find_table)
+    metadata["find"] = {
+        "finder_type": config.find.finder_type,
+        "min_separation_fwhm": config.find.min_separation_fwhm,
+        "min_separation_px": float(config.find.min_separation_fwhm * auto_params.fwhm),
+        "local_sky": config.find.local_sky,
+    }
     if config.stop_after == "find":
         save_metadata_json(f"{output_base}_run_metadata.json", metadata)
         return {"auto_params": auto_params, "find": find_table, "metadata": metadata}
@@ -577,6 +633,9 @@ def run_pipeline(fits_file: str, config: PipelineConfig) -> dict[str, Any]:
         "device": psf_result.info["device"],
         "static_psf": config.psf.static_psf,
         "grid_size": config.psf.grid_size,
+        "max_group_size": config.psf.max_group_size,
+        "fitter_maxiters": config.psf.fitter_maxiters,
+        "fit_all_sources": config.psf.fit_all_sources,
     }
     if config.stop_after == "psf":
         save_metadata_json(f"{output_base}_run_metadata.json", metadata)
@@ -604,10 +663,14 @@ def run_pipeline(fits_file: str, config: PipelineConfig) -> dict[str, Any]:
         fits_label=fits_label,
     )
     metadata["stage_counts"]["allstar"] = len(allstar_table)
+    metadata["stage_counts"]["allstar_rejected"] = int(allstar_table.meta.get("rejected_count", 0))
     r_in_allstar, r_out_allstar = config.allstar.resolve_annulus_radii(auto_params.fwhm)
     metadata["allstar"] = {
         "niters": config.allstar.niters,
         "local_sky": config.allstar.local_sky,
+        "min_separation_fwhm": config.allstar.min_separation_fwhm,
+        "max_group_size": config.allstar.max_group_size,
+        "fitter_maxiters": config.allstar.fitter_maxiters,
         "annulus_r_in_px": float(r_in_allstar),
         "annulus_r_out_px": float(r_out_allstar),
     }

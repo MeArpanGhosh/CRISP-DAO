@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 import warnings
 from typing import Any
 
@@ -11,20 +12,31 @@ import numpy as np
 import photutils.psf as ppsf
 from astropy.io import fits
 from astropy.nddata.utils import overlap_slices
-from astropy.stats import SigmaClip, sigma_clip
+from astropy.stats import mad_std, sigma_clip
 from astropy.table import Table, vstack
 from photutils.aperture import CircularAnnulus
-from photutils.background import Background2D, BkgZoomInterpolator, MedianBackground
 from photutils.detection import IRAFStarFinder
 
-from neural_daophot.auto_params import AutoParams
-from neural_daophot.config import ALLSTAR_APCORR_COLUMNS, ALLSTAR_BASE_COLUMNS, AllstarConfig
+from neural_daophot.auto_params import (
+    AutoParams,
+    build_star_finder,
+    estimate_local_residual_sigma,
+    estimate_smooth_background_2d,
+)
+from neural_daophot.config import (
+    ALLSTAR_APCORR_COLUMNS,
+    ALLSTAR_BASE_COLUMNS,
+    AllstarConfig,
+    default_finder_shape_bounds,
+)
 from neural_daophot.diagnostics import plot_allstar_residual, plot_allstar_sources
 from neural_daophot.io_utils import save_residual_fits, save_table_csv
 from neural_daophot.psf import (
     _connected_components_within_radius,
+    assign_bounded_group_ids,
     build_accepted_residual_image,
     build_pixel_error_map,
+    build_psf_photometry_fitter,
     build_safe_source_grouper,
     normalize_photutils_result_columns,
     populate_psf_catalog_metrics,
@@ -372,22 +384,23 @@ def _make_psf_photometry_fitter(
     grouper: Any,
     aperture_radius: float,
     stamp_size: int,
+    *,
+    xy_bounds: float | None = None,
+    max_group_size: int | None = None,
+    fitter_maxiters: int | None = None,
 ) -> Any:
     """Instantiate Photutils `PSFPhotometry` compatibly across 1.9 / 2.x / 3.x."""
-    sig_params = inspect.signature(ppsf.PSFPhotometry).parameters
-    kwargs: dict[str, Any] = {
-        "psf_model": psf_model,
-        "fit_shape": fitshape,
-        "finder": None,
-        "grouper": grouper,
-    }
-    if "aperture_radius" in sig_params:
-        kwargs["aperture_radius"] = float(aperture_radius)
-    if "progress_bar" in sig_params:
-        kwargs["progress_bar"] = False
-    if "sub_shape" in sig_params:
-        kwargs["sub_shape"] = (int(stamp_size), int(stamp_size))
-    return ppsf.PSFPhotometry(**kwargs)
+    return build_psf_photometry_fitter(
+        psf_model=psf_model,
+        fitshape=fitshape,
+        grouper=grouper,
+        aperture_radius=aperture_radius,
+        stamp_size=stamp_size,
+        xy_bounds=xy_bounds,
+        max_group_size=max_group_size,
+        fitter_maxiters=fitter_maxiters,
+        psf_photometry_cls=ppsf.PSFPhotometry,
+    )
 
 
 def _call_psf_photometry(
@@ -502,92 +515,89 @@ def _estimate_local_sky_deltas(
     return deltas
 
 
-def _estimate_smooth_background_2d(
-    residual_data: np.ndarray,
-    fwhm: float,
+def _collect_tab_known_points(
+    tab: Table,
+    include_fitted_valid: bool = True,
     *,
-    datamin_sub: float | None = None,
-    datamax_sub: float | None = None,
-    extra_mask: np.ndarray | None = None,
-) -> np.ndarray | float:
-    """Estimate coarse 2D residual sky pedestal so sloped fields don't distort hole masking."""
-    resid = np.asarray(residual_data, dtype=np.float64)
-    ny, nx = resid.shape
-    base_invalid = ~np.isfinite(resid)
-    if extra_mask is not None:
-        base_invalid |= np.asarray(extra_mask, dtype=bool)
-
-    bounds_invalid = base_invalid.copy()
-    if datamin_sub is not None and np.isfinite(datamin_sub):
-        bounds_invalid |= resid < float(datamin_sub)
-    if datamax_sub is not None and np.isfinite(datamax_sub):
-        bounds_invalid |= resid > float(datamax_sub)
-
-    use_bounds = int(np.sum(~bounds_invalid)) >= max(16, int(0.05 * resid.size))
-    bkg_mask = bounds_invalid if use_bounds else base_invalid
-    valid_vals = resid[~bkg_mask]
-    if valid_vals.size == 0:
-        return 0.0
-    fallback_med = float(np.median(valid_vals))
-    if not np.isfinite(fallback_med):
-        fallback_med = 0.0
-
-    box_target = max(16, int(round(5.0 * float(fwhm))))
-    box_h = min(ny // 2, box_target)
-    box_w = min(nx // 2, box_target)
-    if box_h < 12 or box_w < 12:
-        return fallback_med
-
-    try:
-        bkg = Background2D(
-            np.nan_to_num(resid, nan=fallback_med),
-            box_size=(int(box_h), int(box_w)),
-            filter_size=(1, 1),
-            mask=bkg_mask,
-            bkg_estimator=MedianBackground(),
-            sigma_clip=SigmaClip(sigma=3.0),
-            interpolator=BkgZoomInterpolator(order=1),
-            exclude_percentile=95.0,
-        )
-        bkg_arr = np.asarray(bkg.background, dtype=np.float64)
-        if bkg_arr.shape == resid.shape and np.all(np.isfinite(bkg_arr)):
-            return bkg_arr
-    except Exception:
-        pass
-    return fallback_med
-
-
-def _collect_tab_known_xy(tab: Table, include_fitted_valid: bool = True) -> np.ndarray | None:
-    """Collect known `(x, y)` from init coordinates and non-quarantined fitted coordinates."""
+    default_sigma: float = 1.0,
+    gain: float = 1.0,
+    psf_unit_peak: float = 0.1,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Collect known `(x, y)`, fluxes, and SNRs from init and non-quarantined fitted rows."""
     if tab is None or len(tab) == 0:
-        return None
+        return None, None, None
     pts: list[np.ndarray] = []
+    flxs: list[np.ndarray] = []
+    snrs: list[np.ndarray] = []
+    eff_area = 2.0 / max(float(psf_unit_peak), 1e-4)
+    gain_safe = max(float(gain), 1e-12)
+
+    def _approx_snr(flux_vals: np.ndarray) -> np.ndarray:
+        denom = np.sqrt(
+            np.maximum(flux_vals, 0.0) / gain_safe + eff_area * float(default_sigma) ** 2
+        )
+        return np.where(
+            np.isfinite(flux_vals) & (flux_vals > 0.0),
+            flux_vals / np.maximum(denom, 1e-12),
+            np.nan,
+        )
+
     xi_col = _col_or_fallback(tab, ("x_init", "x_0", "xcenter"))
     yi_col = _col_or_fallback(tab, ("y_init", "y_0", "ycenter"))
+    fi_col = _col_or_fallback(tab, ("flux_init", "flux_0"))
     if xi_col is not None and yi_col is not None:
         xi = np.asarray(tab[xi_col], dtype=float)
         yi = np.asarray(tab[yi_col], dtype=float)
         ok_i = np.isfinite(xi) & np.isfinite(yi)
         if np.any(ok_i):
             pts.append(np.column_stack([xi[ok_i], yi[ok_i]]))
+            if include_fitted_valid and fi_col is not None:
+                fi = np.asarray(tab[fi_col], dtype=float)
+                fi_sub = np.where(np.isfinite(fi) & (fi > 0.0), fi[ok_i], np.nan)
+                flxs.append(fi_sub)
+                snrs.append(_approx_snr(fi_sub))
+            else:
+                n_i = int(np.sum(ok_i))
+                flxs.append(np.full(n_i, np.nan, dtype=float))
+                snrs.append(np.full(n_i, np.nan, dtype=float))
 
     if include_fitted_valid:
         xf_col = _col_or_fallback(tab, ("x_fit", "xcenter"))
         yf_col = _col_or_fallback(tab, ("y_fit", "ycenter"))
         ff_col = _col_or_fallback(tab, ("flux_fit", "flux_init"))
+        fe_col = _col_or_fallback(tab, ("flux_err", "flux_unc"))
         if xf_col is not None and yf_col is not None:
             xf = np.asarray(tab[xf_col], dtype=float)
             yf = np.asarray(tab[yf_col], dtype=float)
             ok_f = np.isfinite(xf) & np.isfinite(yf)
-            if ff_col is not None:
-                ff = np.asarray(tab[ff_col], dtype=float)
+            ff = np.asarray(tab[ff_col], dtype=float) if ff_col is not None else None
+            if ff is not None:
                 ok_f &= np.isfinite(ff) & (ff > 0.0)
             if "flags" in tab.colnames:
                 ok_f &= (np.asarray(tab["flags"], dtype=int) & _HARD_QUARANTINE_FLAGS) == 0
             if np.any(ok_f):
                 pts.append(np.column_stack([xf[ok_f], yf[ok_f]]))
+                if ff is not None:
+                    ff_sub = ff[ok_f]
+                    flxs.append(ff_sub)
+                    if fe_col is not None:
+                        fe = np.asarray(tab[fe_col], dtype=float)[ok_f]
+                        snr_fit = np.where(
+                            np.isfinite(fe) & (fe > 0.0),
+                            ff_sub / np.maximum(fe, 1e-12),
+                            _approx_snr(ff_sub),
+                        )
+                        snrs.append(snr_fit)
+                    else:
+                        snrs.append(_approx_snr(ff_sub))
+                else:
+                    n_f = int(np.sum(ok_f))
+                    flxs.append(np.full(n_f, np.nan, dtype=float))
+                    snrs.append(np.full(n_f, np.nan, dtype=float))
 
-    return np.vstack(pts) if pts else None
+    if not pts:
+        return None, None, None
+    return np.vstack(pts), np.concatenate(flxs), np.concatenate(snrs)
 
 
 def _estimate_residual_adu_flux(
@@ -702,11 +712,23 @@ def _run_iterative_photutils(
     nan_mask = ~np.isfinite(image_sub)
     has_nans = bool(np.any(nan_mask))
 
-    snr_threshold = max(float(auto_params.detection_threshold / max(auto_params.sigma, 1e-6)), 5.0)
-    min_peak_snr = max(0.6 * snr_threshold, 3.0)
-    base_finder = IRAFStarFinder(
+    snr_threshold = max(float(auto_params.detection_threshold / max(auto_params.sigma, 1e-6)), 2.5)
+    min_peak_snr = max(0.65 * snr_threshold, 2.5)
+    res_slo, res_shi, res_rlo, res_rhi = default_finder_shape_bounds(
+        cfg.finder_type, residual_pass=True
+    )
+    min_sep_px = float(cfg.min_separation_fwhm) * float(auto_params.fwhm)
+    finder_cls_override = IRAFStarFinder if cfg.finder_type == "iraf" else None
+    base_finder = build_star_finder(
+        cfg.finder_type,
         fwhm=float(auto_params.fwhm),
         threshold=snr_threshold,
+        sharplo=res_slo,
+        sharphi=res_shi,
+        roundlo=res_rlo,
+        roundhi=res_rhi,
+        min_separation=min_sep_px,
+        finder_cls=finder_cls_override,
     )
     seen_xy = np.column_stack(
         [
@@ -714,21 +736,94 @@ def _run_iterative_photutils(
             np.asarray(init_guesses["y_0"], dtype=float),
         ]
     )
-    # Exclude core-mismatch residuals right on top of fitted stars while allowing close companions
-    min_new_sep = max(1.5, 0.75 * float(auto_params.fwhm))
+    ny_im, nx_im = image_sub.shape
+    cy0, cx0 = (ny_im - 1) / 2.0, (nx_im - 1) / 2.0
+    r_eval = max(2, int(round(1.5 * float(auto_params.fwhm))))
+    gy0 = max(0, int(round(cy0)) - r_eval)
+    gy1 = min(ny_im, int(round(cy0)) + r_eval + 1)
+    gx0 = max(0, int(round(cx0)) - r_eval)
+    gx1 = min(nx_im, int(round(cx0)) + r_eval + 1)
+    psf_unit_peak = 0.0
+    if gy1 > gy0 and gx1 > gx0:
+        eg_y, eg_x = np.mgrid[gy0:gy1, gx0:gx1]
+        try:
+            psf_unit_peak = float(np.max(psf_model.evaluate(eg_x, eg_y, 1.0, cx0, cy0)))
+        except Exception:
+            psf_unit_peak = 0.0
+    if not np.isfinite(psf_unit_peak) or psf_unit_peak <= 1e-6:
+        psf_unit_peak = 0.88 / max(float(auto_params.fwhm) ** 2, 1.0)
+
+    seen_flux = (
+        np.asarray(init_guesses["flux_0"], dtype=float)
+        if "flux_0" in init_guesses.colnames
+        else np.full(len(seen_xy), np.nan, dtype=float)
+    )
+    eff_area = 2.0 / max(psf_unit_peak, 1e-4)
+    gain_safe = max(float(auto_params.gain), 1e-12)
+    seen_snr = np.where(
+        np.isfinite(seen_flux) & (seen_flux > 0.0),
+        seen_flux
+        / np.sqrt(
+            np.maximum(
+                np.maximum(seen_flux, 0.0) / gain_safe + eff_area * float(auto_params.sigma) ** 2,
+                1e-12,
+            )
+        ),
+        np.nan,
+    )
+    # Protect bright cores against false splits (hard <0.85*FWHM, SNR-guarded <1.5*FWHM)
+    min_new_sep = (
+        max(1.0, min_sep_px, 0.85 * float(auto_params.fwhm))
+        if cfg.min_separation_fwhm > 0.0
+        else max(1.0, 0.85 * float(auto_params.fwhm))
+    )
+    wing_guard_radius = 1.5 * float(auto_params.fwhm)
+    batch_guard_radius = 1.25 * float(auto_params.fwhm)
     active_runner: Any = None
+
+    def _local_annulus_residual_sigma(
+        resid_map: np.ndarray,
+        hole_or_bad: np.ndarray,
+        px: float,
+        py: float,
+        fallback_sig: float,
+    ) -> float:
+        r_in_loc = max(1.0, float(auto_params.fwhm))
+        r_out_loc = max(r_in_loc + 2.0, 2.5 * float(auto_params.fwhm))
+        xi_p, yi_p = int(round(px)), int(round(py))
+        r_i = int(np.ceil(r_out_loc)) + 1
+        y_lo, y_hi = max(0, yi_p - r_i), min(resid_map.shape[0], yi_p + r_i + 1)
+        x_lo, x_hi = max(0, xi_p - r_i), min(resid_map.shape[1], xi_p + r_i + 1)
+        if y_hi <= y_lo or x_hi <= x_lo:
+            return fallback_sig
+        ay, ax = np.mgrid[y_lo:y_hi, x_lo:x_hi]
+        rr2 = (ax - px) ** 2 + (ay - py) ** 2
+        patch = resid_map[y_lo:y_hi, x_lo:x_hi]
+        bad_patch = hole_or_bad[y_lo:y_hi, x_lo:x_hi]
+        ann_vals = patch[
+            (rr2 >= r_in_loc**2) & (rr2 <= r_out_loc**2) & np.isfinite(patch) & (~bad_patch)
+        ]
+        if ann_vals.size < 8:
+            return fallback_sig
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            clipped = sigma_clip(ann_vals, sigma=3.0, maxiters=3, cenfunc="median")
+        surv = np.asarray(clipped.data[~clipped.mask], dtype=float)
+        if surv.size < 5:
+            return fallback_sig
+        return max(float(mad_std(surv)), fallback_sig)
 
     def _current_known_xy() -> np.ndarray:
         return _extract_known_xy(active_runner, seen_xy)
 
     def _residual_finder(residual_data: np.ndarray, mask: np.ndarray | None = None):
-        nonlocal seen_xy
+        nonlocal seen_xy, seen_flux, seen_snr
         # Scale residual by local pixel error (sky + source Poisson) and mask deep negative holes
         # so neither bright-star wings nor hole sidelobes trigger false residual detections.
         resid_arr = np.asarray(residual_data, dtype=np.float64)
         base_mask = mask if mask is not None else (nan_mask if has_nans else None)
         if cfg.local_sky:
-            pedestal = _estimate_smooth_background_2d(
+            pedestal = estimate_smooth_background_2d(
                 resid_arr,
                 auto_params.fwhm,
                 datamin_sub=datamin_sub,
@@ -736,9 +831,31 @@ def _run_iterative_photutils(
                 extra_mask=base_mask,
             )
             resid_for_find = resid_arr - pedestal
+            bkg_valid = np.isfinite(resid_for_find)
+            if base_mask is not None:
+                bkg_valid &= ~np.asarray(base_mask, dtype=bool)
+            if datamin_sub is not None and np.isfinite(datamin_sub):
+                bkg_valid &= resid_arr >= float(datamin_sub)
+            if datamax_sub is not None and np.isfinite(datamax_sub):
+                bkg_valid &= resid_arr <= float(datamax_sub)
+            eff_sigma = estimate_local_residual_sigma(
+                resid_for_find,
+                bkg_valid,
+                auto_params.sigma,
+                is_cli_sigma=(auto_params.param_sources.get("sigma") == "cli"),
+            )
+            if eff_sigma < float(auto_params.sigma):
+                eff_error_map = np.sqrt(
+                    np.maximum(error_map * error_map - float(auto_params.sigma) ** 2, 0.0)
+                    + eff_sigma**2
+                )
+            else:
+                eff_error_map = error_map
         else:
             resid_for_find = resid_arr
-        snr_raw = resid_for_find / np.maximum(error_map, 1e-6)
+            eff_sigma = float(auto_params.sigma)
+            eff_error_map = error_map
+        snr_raw = resid_for_find / np.maximum(eff_error_map, 1e-6)
         hole_mask = ~np.isfinite(snr_raw) | (snr_raw < -5.0)
         finder_mask = (base_mask | hole_mask) if base_mask is not None else hole_mask
         snr_map = np.where(finder_mask, 0.0, snr_raw)
@@ -748,11 +865,30 @@ def _run_iterative_photutils(
         if found is None or len(found) == 0:
             return None
         known_xy = _current_known_xy()
-        keep = []
+        if len(seen_flux) == len(known_xy) and len(seen_snr) == len(known_xy):
+            known_flux = seen_flux
+            known_snr = seen_snr
+        elif len(known_xy) > len(seen_flux):
+            pad_len = len(known_xy) - len(seen_flux)
+            known_flux = np.concatenate([seen_flux, np.full(pad_len, np.nan, dtype=float)])
+            known_snr = np.concatenate([seen_snr, np.full(pad_len, np.nan, dtype=float)])
+        else:
+            known_flux = np.full(len(known_xy), np.nan, dtype=float)
+            known_snr = np.full(len(known_xy), np.nan, dtype=float)
+        keep: list[int] = []
+        batch_xy: list[tuple[float, float]] = []
+        batch_peaks: list[float] = []
         ny_r, nx_r = snr_map.shape
         x_col = "x_centroid" if "x_centroid" in found.colnames else "xcentroid"
         y_col = "y_centroid" if "y_centroid" in found.colnames else "ycentroid"
-        for row_i, row in enumerate(found):
+        if "flux" in found.colnames:
+            sort_order = np.argsort(
+                np.nan_to_num(np.asarray(found["flux"], dtype=float), nan=-np.inf)
+            )[::-1]
+        else:
+            sort_order = np.arange(len(found), dtype=int)
+        for row_i in sort_order:
+            row = found[int(row_i)]
             xc, yc = float(row[x_col]), float(row[y_col])
             if not (np.isfinite(xc) and np.isfinite(yc)):
                 continue
@@ -763,12 +899,62 @@ def _run_iterative_photutils(
             x0, x1 = max(0, xi - 1), min(nx_r, xi + 2)
             if float(np.max(snr_map[y0:y1, x0:x1])) < min_peak_snr:
                 continue
+            if float(snr_map[yi, xi]) < 0.6 * min_peak_snr:
+                continue
+            cand_patch = resid_for_find[y0:y1, x0:x1]
+            cand_peak = float(np.nanmax(cand_patch)) if np.any(np.isfinite(cand_patch)) else 0.0
+            cand_center = (
+                float(resid_for_find[yi, xi]) if np.isfinite(resid_for_find[yi, xi]) else 0.0
+            )
             if len(known_xy) > 0:
-                if np.min(np.hypot(known_xy[:, 0] - xc, known_xy[:, 1] - yc)) < min_new_sep:
+                dists = np.hypot(known_xy[:, 0] - xc, known_xy[:, 1] - yc)
+                if np.min(dists) < min_new_sep:
                     continue
-            keep.append(row_i)
+                near_idx = np.flatnonzero(dists < wing_guard_radius)
+                if near_idx.size > 0:
+                    bright_blocked = False
+                    for ki in near_idx:
+                        kf = float(known_flux[int(ki)])
+                        ksnr = float(known_snr[int(ki)])
+                        if not (np.isfinite(kf) and kf > 0.0):
+                            continue
+                        p_peak = kf * psf_unit_peak
+                        is_bright = (np.isfinite(ksnr) and ksnr >= 25.0) or (
+                            p_peak > 25.0 * eff_sigma
+                        )
+                        if not is_bright:
+                            continue
+                        if cand_center < 0.05 * p_peak:
+                            bright_blocked = True
+                            break
+                        loc_sig = _local_annulus_residual_sigma(
+                            resid_for_find,
+                            finder_mask,
+                            float(known_xy[int(ki), 0]),
+                            float(known_xy[int(ki), 1]),
+                            eff_sigma,
+                        )
+                        if (cand_center / max(loc_sig, 1e-6)) < max(snr_threshold, 5.0):
+                            bright_blocked = True
+                            break
+                    if bright_blocked:
+                        continue
+            if batch_xy:
+                b_arr = np.asarray(batch_xy, dtype=float)
+                b_dists = np.hypot(b_arr[:, 0] - xc, b_arr[:, 1] - yc)
+                if np.min(b_dists) < min_new_sep:
+                    continue
+                near_batch = np.flatnonzero(b_dists < batch_guard_radius)
+                if np.any(near_batch):
+                    max_peer_peak = max(batch_peaks[int(bi)] for bi in near_batch)
+                    if cand_center < 0.25 * max_peer_peak:
+                        continue
+            keep.append(int(row_i))
+            batch_xy.append((xc, yc))
+            batch_peaks.append(cand_peak)
         if not keep:
             return None
+        keep.sort()
         kept = found[keep]
         if "id" in kept.colnames and len(kept) > 0:
             kept["id"] = np.arange(1, len(kept) + 1, dtype=int)
@@ -778,11 +964,23 @@ def _run_iterative_photutils(
                 np.asarray(kept[y_col], dtype=float),
             ]
         )
+        new_flux = _estimate_residual_adu_flux(
+            resid_for_find, new_xy[:, 0], new_xy[:, 1], aperture_radius
+        )
+        new_snr = new_flux / np.sqrt(
+            np.maximum(
+                np.maximum(new_flux, 0.0) / gain_safe + eff_area * max(eff_sigma, 1e-6) ** 2,
+                1e-12,
+            )
+        )
         seen_xy = np.vstack([known_xy, new_xy]) if len(known_xy) > 0 else new_xy
+        seen_flux = np.concatenate([known_flux, new_flux]) if len(known_xy) > 0 else new_flux
+        seen_snr = np.concatenate([known_snr, new_snr]) if len(known_xy) > 0 else new_snr
         return kept
 
     if hasattr(ppsf, "PSFPhotometry") and hasattr(ppsf, "SourceGrouper"):
-        grouper = build_safe_source_grouper(grouping_radius)
+        grouper = build_safe_source_grouper(grouping_radius, max_group_size=cfg.max_group_size)
+        xy_bound = max(2.0, 0.75 * float(auto_params.fwhm))
         resid_dim = resolve_residual_box_size(psf_model, stamp_size, fit_size)
         modern_init, iter_detected, next_id = _normalize_modern_init(init_guesses)
         if cfg.local_sky:
@@ -795,6 +993,13 @@ def _run_iterative_photutils(
                 datamin_sub=datamin_sub,
                 datamax_sub=datamax_sub,
             )
+        modern_init = assign_bounded_group_ids(
+            modern_init,
+            grouper,
+            stage_label="ALLSTAR iter 1",
+            max_group_size=cfg.max_group_size,
+            fitter_maxiters=cfg.fitter_maxiters,
+        )
 
         cur_fitter = _make_psf_photometry_fitter(
             psf_model=psf_model,
@@ -802,7 +1007,11 @@ def _run_iterative_photutils(
             grouper=grouper,
             aperture_radius=aperture_radius,
             stamp_size=stamp_size,
+            xy_bounds=xy_bound,
+            max_group_size=cfg.max_group_size,
+            fitter_maxiters=cfg.fitter_maxiters,
         )
+        t0_iter1 = time.perf_counter()
         cur_tab = _call_psf_photometry(
             cur_fitter,
             image_sub=image_sub,
@@ -810,6 +1019,11 @@ def _run_iterative_photutils(
             nan_mask=nan_mask,
             has_nans=has_nans,
             init_params=modern_init,
+        )
+        logger.info(
+            "ALLSTAR iter 1: PSFPhotometry finished in %.2fs (%d source(s)).",
+            time.perf_counter() - t0_iter1,
+            len(cur_tab),
         )
         quarantined_tables: list[Table] = []
 
@@ -823,9 +1037,19 @@ def _run_iterative_photutils(
                     resid_dim,
                     fallback_residual=cur_raw_resid,
                 )
-                tab_xy = _collect_tab_known_xy(cur_tab, include_fitted_valid=True)
-                if tab_xy is not None:
+                tab_xy, tab_flux, tab_snr = _collect_tab_known_points(
+                    cur_tab,
+                    include_fitted_valid=True,
+                    default_sigma=auto_params.sigma,
+                    gain=auto_params.gain,
+                    psf_unit_peak=psf_unit_peak,
+                )
+                if tab_xy is not None and tab_flux is not None and tab_snr is not None:
                     seen_xy = np.vstack([seen_xy, tab_xy]) if len(seen_xy) > 0 else tab_xy
+                    seen_flux = (
+                        np.concatenate([seen_flux, tab_flux]) if len(seen_flux) > 0 else tab_flux
+                    )
+                    seen_snr = np.concatenate([seen_snr, tab_snr]) if len(seen_snr) > 0 else tab_snr
 
                 found_new = _residual_finder(cur_resid, mask=nan_mask if has_nans else None)
                 if found_new is None or len(found_new) == 0:
@@ -856,9 +1080,13 @@ def _run_iterative_photutils(
                 )
                 if q_tab is not None and len(q_tab) > 0:
                     quarantined_tables.append(q_tab)
-                    q_xy = _collect_tab_known_xy(q_tab, include_fitted_valid=False)
-                    if q_xy is not None:
+                    q_xy, q_flux, q_snr = _collect_tab_known_points(
+                        q_tab, include_fitted_valid=False
+                    )
+                    if q_xy is not None and q_flux is not None and q_snr is not None:
                         seen_xy = np.vstack([seen_xy, q_xy])
+                        seen_flux = np.concatenate([seen_flux, q_flux])
+                        seen_snr = np.concatenate([seen_snr, q_snr])
 
                 n_new = len(new_xs)
                 new_ids = np.arange(next_id, next_id + n_new, dtype=int)
@@ -899,6 +1127,13 @@ def _run_iterative_photutils(
                     if len(survivors_init) > 0
                     else new_init
                 )
+                joint_init = assign_bounded_group_ids(
+                    joint_init,
+                    grouper,
+                    stage_label=f"ALLSTAR iter {iter_num}",
+                    max_group_size=cfg.max_group_size,
+                    fitter_maxiters=cfg.fitter_maxiters,
+                )
 
                 cur_fitter = _make_psf_photometry_fitter(
                     psf_model=psf_model,
@@ -906,7 +1141,11 @@ def _run_iterative_photutils(
                     grouper=grouper,
                     aperture_radius=aperture_radius,
                     stamp_size=stamp_size,
+                    xy_bounds=xy_bound,
+                    max_group_size=cfg.max_group_size,
+                    fitter_maxiters=cfg.fitter_maxiters,
                 )
+                t0_iterk = time.perf_counter()
                 cur_tab = _call_psf_photometry(
                     cur_fitter,
                     image_sub=image_sub,
@@ -914,6 +1153,12 @@ def _run_iterative_photutils(
                     nan_mask=nan_mask,
                     has_nans=has_nans,
                     init_params=joint_init,
+                )
+                logger.info(
+                    "ALLSTAR iter %d: PSFPhotometry finished in %.2fs (%d source(s)).",
+                    iter_num,
+                    time.perf_counter() - t0_iterk,
+                    len(cur_tab),
                 )
 
         active_final = _attach_iter_detected(cur_tab, iter_detected, default_iter=1)
@@ -1026,6 +1271,7 @@ def run_allstar(
         stage_name="ALLSTAR",
         data=data,
         grouping_radius=grouping_radius,
+        min_fit_snr=cfg.min_fit_snr,
     )
     image_sub = np.asarray(data, dtype=np.float64) - float(auto_params.sky)
 
@@ -1033,6 +1279,7 @@ def run_allstar(
         empty = Table()
         for col in ALLSTAR_BASE_COLUMNS + ["flux_fit", "flux_err"]:
             empty[col] = np.array([], dtype=int if col == "niter" else float)
+        empty.meta["rejected_count"] = 0
         residual_image = image_sub.copy()
         if output_base is not None:
             save_table_csv(
@@ -1040,6 +1287,12 @@ def run_allstar(
                 f"{output_base}_allstar_photometry.csv",
                 columns=ALLSTAR_BASE_COLUMNS,
                 label="ALLSTAR photometry results",
+            )
+            save_table_csv(
+                empty,
+                f"{output_base}_allstar_rejected.csv",
+                columns=ALLSTAR_BASE_COLUMNS,
+                label="ALLSTAR rejected sources",
             )
             save_residual_fits(
                 f"{output_base}_allstar_residual.fits", residual_image, header=header
@@ -1105,19 +1358,49 @@ def run_allstar(
     else:
         allstar_table["niter"] = np.full(len(allstar_table), int(cfg.niters), dtype=int)
 
-    logger.info("ALLSTAR completed: %d sources fitted.", len(allstar_table))
+    ny_img, nx_img = data.shape
+    xs_out = np.asarray(allstar_table["xcenter"], dtype=float)
+    ys_out = np.asarray(allstar_table["ycenter"], dtype=float)
+    mags_out = np.asarray(allstar_table["mag_inst"], dtype=float)
+    valid_out_mask = (
+        np.isfinite(mags_out)
+        & np.isfinite(xs_out)
+        & np.isfinite(ys_out)
+        & (xs_out >= 0.0)
+        & (xs_out <= float(nx_img))
+        & (ys_out >= 0.0)
+        & (ys_out <= float(ny_img))
+    )
+    valid_table = allstar_table[valid_out_mask]
+    rejected_table = allstar_table[~valid_out_mask]
+    valid_table.meta["rejected_count"] = len(rejected_table)
+
+    logger.info(
+        "ALLSTAR completed: %d valid source(s), %d rejected/non-converged source(s).",
+        len(valid_table),
+        len(rejected_table),
+    )
 
     if output_base is not None:
-        allstar_cols = [c for c in ALLSTAR_BASE_COLUMNS if c in allstar_table.colnames]
+        allstar_cols = [c for c in ALLSTAR_BASE_COLUMNS if c in valid_table.colnames]
         save_table_csv(
-            allstar_table,
+            valid_table,
             f"{output_base}_allstar_photometry.csv",
             columns=allstar_cols,
             label="ALLSTAR photometry results",
         )
+        rejected_cols = [
+            c for c in [*ALLSTAR_BASE_COLUMNS, "flux_fit", "flags"] if c in rejected_table.colnames
+        ]
+        save_table_csv(
+            rejected_table,
+            f"{output_base}_allstar_rejected.csv",
+            columns=rejected_cols,
+            label="ALLSTAR rejected sources",
+        )
         plot_allstar_sources(
             data=data,
-            allstar_table=allstar_table,
+            allstar_table=valid_table,
             fwhm=auto_params.fwhm,
             out_path=f"{output_base}_allstar_sources.png",
             title=f"ALLSTAR Fitted Sources - {fits_label}",
@@ -1131,4 +1414,4 @@ def run_allstar(
             title=f"ALLSTAR Residual - {fits_label}",
         )
 
-    return allstar_table, residual_image
+    return valid_table, residual_image

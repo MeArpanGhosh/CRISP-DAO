@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+import math
+import warnings
 from dataclasses import asdict, dataclass
 from typing import Any
 
 import numpy as np
 from astropy.io import fits
-from astropy.stats import mad_std, sigma_clipped_stats
+from astropy.stats import SigmaClip, mad_std, sigma_clip, sigma_clipped_stats
 from astropy.table import Table
+from photutils.background import Background2D, MedianBackground
 from photutils.detection import DAOStarFinder, IRAFStarFinder
 from scipy.ndimage import binary_dilation
 from scipy.optimize import least_squares
 
-from neural_daophot.config import AutoParamsConfig
+from neural_daophot.config import AutoParamsConfig, default_finder_shape_bounds
 from neural_daophot.io_utils import parse_detector_header_params
 
 logger = logging.getLogger(__name__)
@@ -46,31 +50,75 @@ def build_star_finder(
     finder_type: str,
     fwhm: float,
     threshold: float,
-    sharplo: float = 0.2,
-    sharphi: float = 1.0,
-    roundlo: float = -1.0,
-    roundhi: float = 1.0,
+    sharplo: float | None = None,
+    sharphi: float | None = None,
+    roundlo: float | None = None,
+    roundhi: float | None = None,
+    min_separation: float | None = None,
+    peak_max: float | None = None,
+    n_brightest: int | None = None,
+    finder_cls: Any | None = None,
 ):
-    """Construct a Photutils star finder instance with consistent thresholds."""
-    if finder_type == "iraf":
-        return IRAFStarFinder(
-            fwhm=float(fwhm),
-            threshold=float(threshold),
-            sharplo=float(sharplo),
-            sharphi=float(sharphi),
-            roundlo=float(roundlo),
-            roundhi=float(roundhi),
-        )
-    if finder_type == "dao":
-        return DAOStarFinder(
-            fwhm=float(fwhm),
-            threshold=float(threshold),
-            sharplo=float(sharplo),
-            sharphi=float(sharphi),
-            roundlo=float(roundlo),
-            roundhi=float(roundhi),
-        )
-    raise ValueError(f"Unsupported finder_type: {finder_type!r}")
+    """Construct a Photutils star finder across 2.x and 3.0+ APIs without warnings."""
+    if finder_cls is None:
+        if finder_type == "iraf":
+            finder_cls = IRAFStarFinder
+        elif finder_type == "dao":
+            finder_cls = DAOStarFinder
+        else:
+            raise ValueError(f"Unsupported finder_type: {finder_type!r}")
+
+    d_slo, d_shi, d_rlo, d_rhi = default_finder_shape_bounds(finder_type)
+    s_lo = d_slo if sharplo is None else float(sharplo)
+    s_hi = d_shi if sharphi is None else float(sharphi)
+    r_lo = d_rlo if roundlo is None else float(roundlo)
+    r_hi = d_rhi if roundhi is None else float(roundhi)
+
+    params = inspect.signature(finder_cls.__init__).parameters
+    kwargs: dict[str, Any] = {
+        "fwhm": float(fwhm),
+        "threshold": float(threshold),
+    }
+
+    if "sharpness_range" in params:
+        kwargs["sharpness_range"] = (s_lo, s_hi)
+    else:
+        if "sharplo" in params:
+            kwargs["sharplo"] = s_lo
+        if "sharphi" in params:
+            kwargs["sharphi"] = s_hi
+
+    if "roundness_range" in params:
+        kwargs["roundness_range"] = (r_lo, r_hi)
+    else:
+        if "roundlo" in params:
+            kwargs["roundlo"] = r_lo
+        if "roundhi" in params:
+            kwargs["roundhi"] = r_hi
+
+    if min_separation is not None:
+        min_sep_px = float(min_separation)
+        if not math.isfinite(min_sep_px) or min_sep_px < 0.0:
+            raise ValueError(f"min_separation must be finite and >= 0; got {min_sep_px}.")
+        min_sep_fwhm = min_sep_px / max(float(fwhm), 1e-6)
+        if "min_separation" in params:
+            kwargs["min_separation"] = min_sep_px
+        elif "minsep_fwhm" in params:
+            kwargs["minsep_fwhm"] = min_sep_fwhm
+
+    if peak_max is not None:
+        if "peak_max" in params:
+            kwargs["peak_max"] = float(peak_max)
+        elif "peakmax" in params:
+            kwargs["peakmax"] = float(peak_max)
+
+    if n_brightest is not None:
+        if "n_brightest" in params:
+            kwargs["n_brightest"] = int(n_brightest)
+        elif "brightest" in params:
+            kwargs["brightest"] = int(n_brightest)
+
+    return finder_cls(**kwargs)
 
 
 def create_source_mask(
@@ -276,6 +324,118 @@ def estimate_masked_sky(
         _, _, clipped_std = sigma_clipped_stats(sky_pixels, sigma=clip_sigma, maxiters=5)
         sigma = float(clipped_std)
     return sky, max(sigma, 1e-6)
+
+
+def _parse_photutils_major_version(version_str: str) -> int | None:
+    """Extract leading integer major version from a Photutils version string."""
+    digits: list[str] = []
+    for ch in str(version_str).strip():
+        if ch.isdigit():
+            digits.append(ch)
+        else:
+            break
+    return int("".join(digits)) if digits else None
+
+
+def _background2d_interp_kwargs(
+    bg2d_cls: Any = Background2D,
+    photutils_version: str | None = None,
+) -> dict[str, Any]:
+    """Select non-deprecated Background2D interpolation kwargs across Photutils 2.x/3.0+."""
+    params = inspect.signature(bg2d_cls.__init__).parameters
+    if "interpolator" not in params:
+        return {}
+    if photutils_version is None:
+        import photutils
+
+        photutils_version = getattr(photutils, "__version__", "")
+    major = _parse_photutils_major_version(photutils_version)
+    if major is not None and major < 3:
+        from photutils.background import BkgZoomInterpolator
+
+        return {"interpolator": BkgZoomInterpolator(order=1)}
+    return {}
+
+
+def estimate_smooth_background_2d(
+    image: np.ndarray,
+    fwhm: float,
+    *,
+    datamin_sub: float | None = None,
+    datamax_sub: float | None = None,
+    extra_mask: np.ndarray | None = None,
+) -> np.ndarray | float:
+    """Estimate a coarse 2D smooth sky mesh, falling back safely on tiny/masked frames."""
+    arr = np.asarray(image, dtype=np.float64)
+    ny, nx = arr.shape
+    base_invalid = ~np.isfinite(arr)
+    if extra_mask is not None:
+        base_invalid |= np.asarray(extra_mask, dtype=bool)
+
+    bounds_invalid = base_invalid.copy()
+    if datamin_sub is not None and np.isfinite(datamin_sub):
+        bounds_invalid |= arr < float(datamin_sub)
+    if datamax_sub is not None and np.isfinite(datamax_sub):
+        bounds_invalid |= arr > float(datamax_sub)
+
+    use_bounds = int(np.sum(~bounds_invalid)) >= max(16, int(0.05 * arr.size))
+    bkg_mask = bounds_invalid if use_bounds else base_invalid
+    valid_vals = arr[~bkg_mask]
+    if valid_vals.size == 0:
+        return 0.0
+    fallback_med = float(np.median(valid_vals))
+    if not np.isfinite(fallback_med):
+        fallback_med = 0.0
+
+    box_target = max(16, int(round(5.0 * float(fwhm))))
+    box_h = min(ny // 2, box_target)
+    box_w = min(nx // 2, box_target)
+    if box_h < 12 or box_w < 12:
+        return fallback_med
+
+    try:
+        bkg = Background2D(
+            np.nan_to_num(arr, nan=fallback_med),
+            box_size=(int(box_h), int(box_w)),
+            filter_size=(1, 1),
+            mask=bkg_mask,
+            bkg_estimator=MedianBackground(),
+            sigma_clip=SigmaClip(sigma=3.0),
+            exclude_percentile=95.0,
+            **_background2d_interp_kwargs(Background2D),
+        )
+        bkg_arr = np.asarray(bkg.background, dtype=np.float64)
+        if bkg_arr.shape == arr.shape and np.all(np.isfinite(bkg_arr)):
+            return bkg_arr
+    except Exception:
+        pass
+    return fallback_med
+
+
+def estimate_local_residual_sigma(
+    residual_sub: np.ndarray,
+    valid_mask: np.ndarray,
+    global_sigma: float,
+    is_cli_sigma: bool = False,
+) -> float:
+    """Recover true local noise RMS on locally flattened frames without perturbing flat/CLI runs."""
+    g_sig = float(global_sigma)
+    if is_cli_sigma or not np.isfinite(g_sig) or g_sig <= 0.0:
+        return g_sig
+    arr = np.asarray(residual_sub, dtype=np.float64)
+    vals = arr[np.asarray(valid_mask, dtype=bool) & np.isfinite(arr)]
+    if vals.size < 25:
+        return g_sig
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        clipped = sigma_clip(vals, sigma=3.0, maxiters=5, cenfunc="median")
+    surv = np.asarray(clipped.data[~clipped.mask], dtype=np.float64)
+    if surv.size < 25:
+        return g_sig
+    loc_sig = float(mad_std(surv))
+    if np.isfinite(loc_sig) and 1e-6 < loc_sig < 0.75 * g_sig:
+        return loc_sig
+    return g_sig
 
 
 def characterize_image(

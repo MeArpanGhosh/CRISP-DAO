@@ -537,24 +537,62 @@ def build_oversampled_empirical(
     return result.astype(np.float32)
 
 
-def center_psf(psf: np.ndarray, tolerance: float = 1e-6) -> np.ndarray:
-    """Center an oversampled PSF at exact (size - 1) / 2 via non-wrapping Fourier shift."""
-    arr = np.asarray(psf, dtype=np.float32)
+def measure_psf_core_offset(
+    psf: np.ndarray,
+    oversampling: int | None = None,
+    core_radius_px: float = 1.5,
+) -> tuple[float, float]:
+    """Measure `(shift_x, shift_y)` in grid pixels needed to center PSF core on `(size-1)/2`."""
+    arr = np.clip(np.asarray(psf, dtype=np.float64), 0.0, None)
+    if arr.ndim != 2 or arr.shape[0] < 3 or arr.shape[1] < 3 or float(arr.sum()) <= 1e-30:
+        return 0.0, 0.0
     yy, xx = np.indices(arr.shape)
     tx = (arr.shape[1] - 1) / 2.0
     ty = (arr.shape[0] - 1) / 2.0
+    r_core = (
+        max(2.0, float(core_radius_px) * float(oversampling))
+        if oversampling is not None and int(oversampling) >= 1
+        else max(2.0, min(arr.shape) / 6.0)
+    )
+    r_core2 = r_core * r_core
+    py0, px0 = np.unravel_index(int(np.argmax(arr)), arr.shape)
+    cx, cy = float(px0), float(py0)
+    for _ in range(3):
+        in_core = ((xx - cx) ** 2 + (yy - cy) ** 2) <= r_core2
+        core_w = np.where(in_core, arr, 0.0)
+        wsum = float(core_w.sum())
+        if wsum <= 1e-30:
+            break
+        cx = float((xx * core_w).sum() / wsum)
+        cy = float((yy * core_w).sum() / wsum)
+    if not (np.isfinite(cx) and np.isfinite(cy)):
+        return 0.0, 0.0
+    return float(tx - cx), float(ty - cy)
+
+
+def center_psf(
+    psf: np.ndarray,
+    tolerance: float = 1e-6,
+    oversampling: int | None = None,
+    core_radius_px: float = 1.5,
+) -> np.ndarray:
+    """Center an oversampled PSF on its core centroid at `(size - 1) / 2` via Fourier shift."""
+    arr = np.asarray(psf, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] < 3 or arr.shape[1] < 3:
+        return arr.copy()
     pad = max(8, arr.shape[0] // 2)
 
     for _ in range(2):
-        total = max(float(arr.sum()), 1e-30)
-        cx = float((xx * arr).sum() / total)
-        cy = float((yy * arr).sum() / total)
-        shift_x = tx - cx
-        shift_y = ty - cy
+        work = np.clip(np.asarray(arr, dtype=np.float64), 0.0, None)
+        if float(work.sum()) <= 1e-30:
+            return arr.copy()
+        shift_x, shift_y = measure_psf_core_offset(
+            work, oversampling=oversampling, core_radius_px=core_radius_px
+        )
         if max(abs(shift_x), abs(shift_y)) <= tolerance:
             return arr.copy()
 
-        padded = np.pad(arr, pad_width=pad, mode="constant", constant_values=0.0)
+        padded = np.pad(work, pad_width=pad, mode="constant", constant_values=0.0)
         shifted_pad = fourier_shift_2d(padded, shift_y, shift_x)
         shifted = shifted_pad[pad : pad + arr.shape[0], pad : pad + arr.shape[1]]
         shifted = np.clip(shifted, 0.0, None)
@@ -808,7 +846,7 @@ def build_prepixel_empirical_base(
             .numpy()
             .astype(np.float32)
         )
-    return center_psf(res)
+    return center_psf(res, oversampling=oversampling)
 
 
 def train_spatially_conditioned_regularizer(
@@ -1183,7 +1221,7 @@ def build_neural_epsf(
             image_shape[0],
             resolved_device,
         )
-        central = center_psf(central)
+        central = center_psf(central, oversampling=oversampling)
 
         history.append(
             {

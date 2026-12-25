@@ -24,6 +24,23 @@ ALLSTAR_BASE_COLUMNS = [
 ALLSTAR_APCORR_COLUMNS = [*ALLSTAR_BASE_COLUMNS, "mag_apcorr", "mag_apcorr_err"]
 
 
+def default_finder_shape_bounds(
+    finder_type: str,
+    *,
+    residual_pass: bool = False,
+) -> tuple[float, float, float, float]:
+    """Return sensible `(sharplo, sharphi, roundlo, roundhi)` bounds for `finder_type`."""
+    if finder_type == "iraf":
+        if residual_pass:
+            return (0.15, 2.5, -1.0, 1.0)
+        return (0.2, 2.0, -1.0, 1.0)
+    if finder_type == "dao":
+        if residual_pass:
+            return (0.15, 1.4, -1.5, 1.5)
+        return (0.2, 1.0, -1.0, 1.0)
+    raise ValueError(f"Unsupported finder_type={finder_type!r}; choose from {VALID_FINDERS}.")
+
+
 @dataclass
 class AutoParamsConfig:
     """Parameters controlling automated frame characterization and DAOPHOT limits."""
@@ -40,10 +57,10 @@ class AutoParamsConfig:
     mask_dilation_iters: int = 2
     clip_sigma: float = 3.0
     finder_type: str = "iraf"
-    finder_sharplo: float = 0.2
-    finder_sharphi: float = 1.0
-    finder_roundlo: float = -1.0
-    finder_roundhi: float = 1.0
+    finder_sharplo: float | None = None
+    finder_sharphi: float | None = None
+    finder_roundlo: float | None = None
+    finder_roundhi: float | None = None
     fwhm_override: float | None = None
     sky_override: float | None = None
     sigma_override: float | None = None
@@ -81,6 +98,15 @@ class AutoParamsConfig:
             and self.datamin_override >= self.datamax_override
         ):
             raise ValueError("datamin_override must be strictly less than datamax_override.")
+        d_slo, d_shi, d_rlo, d_rhi = default_finder_shape_bounds(self.finder_type)
+        if self.finder_sharplo is None:
+            self.finder_sharplo = d_slo
+        if self.finder_sharphi is None:
+            self.finder_sharphi = d_shi
+        if self.finder_roundlo is None:
+            self.finder_roundlo = d_rlo
+        if self.finder_roundhi is None:
+            self.finder_roundhi = d_rhi
 
 
 @dataclass
@@ -88,16 +114,31 @@ class FindConfig:
     """Parameters for Task 1 (FIND / daofind)."""
 
     finder_type: str = "iraf"
-    sharplo: float = 0.2
-    sharphi: float = 1.0
-    roundlo: float = -1.0
-    roundhi: float = 1.0
+    sharplo: float | None = None
+    sharphi: float | None = None
+    roundlo: float | None = None
+    roundhi: float | None = None
+    min_separation_fwhm: float = 0.75
+    local_sky: bool = True
 
     def __post_init__(self) -> None:
         if self.finder_type not in VALID_FINDERS:
             raise ValueError(
                 f"Unsupported finder_type={self.finder_type!r}; choose from {VALID_FINDERS}."
             )
+        if not math.isfinite(self.min_separation_fwhm) or self.min_separation_fwhm < 0.0:
+            raise ValueError(
+                f"min_separation_fwhm must be finite and >= 0; got {self.min_separation_fwhm}."
+            )
+        d_slo, d_shi, d_rlo, d_rhi = default_finder_shape_bounds(self.finder_type)
+        if self.sharplo is None:
+            self.sharplo = d_slo
+        if self.sharphi is None:
+            self.sharphi = d_shi
+        if self.roundlo is None:
+            self.roundlo = d_rlo
+        if self.roundhi is None:
+            self.roundhi = d_rhi
 
 
 def _resolve_sky_annulus_radii(
@@ -173,6 +214,17 @@ class PickConfig:
     fwhm_mad_sigma: float = 3.0
     ellip_mad_sigma: float = 3.0
     min_snr: float = 3.0
+    neighbor_noise_flux_ratio: float = 0.015
+    neighbor_noise_min_snr: float = 5.0
+
+    def __post_init__(self) -> None:
+        if (
+            not math.isfinite(self.neighbor_noise_flux_ratio)
+            or self.neighbor_noise_flux_ratio < 0.0
+        ):
+            raise ValueError("neighbor_noise_flux_ratio must be finite and >= 0.")
+        if not math.isfinite(self.neighbor_noise_min_snr) or self.neighbor_noise_min_snr < 0.0:
+            raise ValueError("neighbor_noise_min_snr must be finite and >= 0.")
 
     def resolve_stamp_size(self, fwhm: float) -> int:
         """Return an odd stamp size in pixels covering the PSF wings."""
@@ -212,6 +264,10 @@ class NeuralPSFConfig:
     seed: int = 42
     grouping_radius_fwhm_mult: float = 2.0
     fit_box_fwhm_mult: float = 2.5
+    max_group_size: int = 8
+    fitter_maxiters: int = 60
+    fit_all_sources: bool = True
+    min_fit_snr: float = 1.0
     zero_point: float = 25.0
 
     def __post_init__(self) -> None:
@@ -223,6 +279,12 @@ class NeuralPSFConfig:
             raise ValueError("epochs must be >= 1.")
         if self.n_boot < 0:
             raise ValueError("n_boot must be >= 0.")
+        if self.max_group_size < 1:
+            raise ValueError("max_group_size must be >= 1.")
+        if self.fitter_maxiters < 1:
+            raise ValueError("fitter_maxiters must be >= 1.")
+        if not math.isfinite(self.min_fit_snr) or self.min_fit_snr < 0.0:
+            raise ValueError("min_fit_snr must be finite and >= 0.")
         if not math.isfinite(self.validation_fraction) or not (
             0.0 <= self.validation_fraction < 1.0
         ):
@@ -242,6 +304,11 @@ class AllstarConfig:
     fit_box_fwhm_mult: float = 2.5
     aperture_radius_fwhm_mult: float = 1.5
     local_sky: bool = True
+    min_separation_fwhm: float = 0.75
+    finder_type: str = "iraf"
+    max_group_size: int = 8
+    fitter_maxiters: int = 60
+    min_fit_snr: float = 1.0
     annulus_r_in_fwhm_mult: float = 4.0
     annulus_r_in_offset: float = 1.0
     annulus_r_out_fwhm_mult: float = 4.0
@@ -269,6 +336,20 @@ class AllstarConfig:
     def __post_init__(self) -> None:
         if self.niters < 1:
             raise ValueError("allstar niters must be >= 1.")
+        if self.max_group_size < 1:
+            raise ValueError("max_group_size must be >= 1.")
+        if self.fitter_maxiters < 1:
+            raise ValueError("fitter_maxiters must be >= 1.")
+        if not math.isfinite(self.min_fit_snr) or self.min_fit_snr < 0.0:
+            raise ValueError("min_fit_snr must be finite and >= 0.")
+        if self.finder_type not in VALID_FINDERS:
+            raise ValueError(
+                f"Unsupported finder_type={self.finder_type!r}; choose from {VALID_FINDERS}."
+            )
+        if not math.isfinite(self.min_separation_fwhm) or self.min_separation_fwhm < 0.0:
+            raise ValueError(
+                f"min_separation_fwhm must be finite and >= 0; got {self.min_separation_fwhm}."
+            )
 
 
 @dataclass

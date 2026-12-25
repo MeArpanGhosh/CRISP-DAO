@@ -31,8 +31,8 @@ PICK_CSV_COLUMNS = [
 ]
 
 
-def local_background_border(star: np.ndarray, border: int = 3) -> tuple[float, float]:
-    """Estimate robust local background median and MAD-scaled dispersion from stamp borders."""
+def _border_median_and_raw_mad(star: np.ndarray, border: int = 3) -> tuple[float, float]:
+    """Return border median and raw MAD-scaled std dispersion (without positive floor)."""
     b = min(int(border), max(1, star.shape[0] // 4)) if star.shape[0] < 13 else int(border)
     border_mask = np.zeros(star.shape, dtype=bool)
     border_mask[:b, :] = True
@@ -42,6 +42,12 @@ def local_background_border(star: np.ndarray, border: int = 3) -> tuple[float, f
     edge = np.asarray(star[border_mask], dtype=float)
     med = float(np.median(edge))
     mad = 1.4826 * float(np.median(np.abs(edge - med)))
+    return med, mad
+
+
+def local_background_border(star: np.ndarray, border: int = 3) -> tuple[float, float]:
+    """Estimate robust local background median and MAD-scaled dispersion from stamp borders."""
+    med, mad = _border_median_and_raw_mad(star, border=border)
     return med, max(mad, 1.0)
 
 
@@ -81,15 +87,21 @@ def calculate_star_morphology(cutout: np.ndarray, border: int = 3) -> tuple[floa
     surrounding = 0.25 * (
         float(arr[c - 1, c]) + float(arr[c + 1, c]) + float(arr[c, c - 1]) + float(arr[c, c + 1])
     )
-    med, _ = local_background_border(arr, border=border)
+    med, raw_mad = _border_median_and_raw_mad(arr, border=border)
 
-    sharpness = (peak - med) / max(surrounding - med, 1e-5)
+    peak_net = peak - med
+    denom = surrounding - med
+    min_denom = max(1e-4, 0.1 * raw_mad, 1e-3 * max(peak_net, 0.0))
+    if not (np.isfinite(peak_net) and np.isfinite(denom)) or peak_net <= 0.0 or denom <= min_denom:
+        sharpness = float("nan")
+    else:
+        sharpness = float(peak_net / denom)
 
     y, x = np.indices(arr.shape)
     flux = np.clip(arr - med, 0.0, None)
     total = float(np.sum(flux))
     if total <= 0:
-        return 0.0, 0.0
+        return float("nan"), 0.0
 
     x_mean = float(np.sum(x * flux)) / total
     y_mean = float(np.sum(y * flux)) / total
@@ -110,6 +122,25 @@ def calculate_star_morphology(cutout: np.ndarray, border: int = 3) -> tuple[floa
     return float(sharpness), float(roundness)
 
 
+def _is_negligible_neighbor(
+    cand_flux: float,
+    nbr_flux: float,
+    nbr_snr: float | None,
+    flux_ratio: float,
+    min_snr: float,
+) -> bool:
+    """Return True if a catalog neighbor is faint/noisy background junk safe to ignore in PICK."""
+    if not np.isfinite(cand_flux) or cand_flux <= 0.0 or not np.isfinite(nbr_flux):
+        return False
+    if nbr_flux <= 0.0:
+        return True
+    if nbr_flux < float(flux_ratio) * float(cand_flux):
+        return True
+    if nbr_snr is not None and np.isfinite(nbr_snr) and float(nbr_snr) < float(min_snr):
+        return True
+    return False
+
+
 def _select_isolated_candidates(
     candidate_indices: np.ndarray,
     all_coords: np.ndarray,
@@ -120,6 +151,9 @@ def _select_isolated_candidates(
     neighbor_flux_ratio: float = 0.1,
     inner_exclusion: float = 0.0,
     cutout_half: int | None = None,
+    all_snr: np.ndarray | None = None,
+    noise_flux_ratio: float = 0.015,
+    noise_min_snr: float = 5.0,
 ) -> list[int]:
     """Greedily pick brightest isolated candidates without catalog neighbors inside separation."""
     if len(candidate_indices) == 0 or len(all_coords) == 0:
@@ -156,6 +190,15 @@ def _select_isolated_candidates(
         for tree_i in neighbors:
             n_idx = int(finite_orig_indices[tree_i])
             if n_idx == idx:
+                continue
+            nbr_snr = float(all_snr[n_idx]) if all_snr is not None else None
+            if _is_negligible_neighbor(
+                float(all_flux[idx]),
+                float(all_flux[n_idx]),
+                nbr_snr,
+                flux_ratio=noise_flux_ratio,
+                min_snr=noise_min_snr,
+            ):
                 continue
             dist = float(np.hypot(all_coords[n_idx, 0] - xy[0], all_coords[n_idx, 1] - xy[1]))
             in_cutout = False
@@ -344,6 +387,9 @@ def run_pick(
                     max_stars=cfg.max_stars,
                     strict_neighbors=True,
                     cutout_half=half,
+                    all_snr=snrs,
+                    noise_flux_ratio=cfg.neighbor_noise_flux_ratio,
+                    noise_min_snr=cfg.neighbor_noise_min_snr,
                 )
                 if len(sel_idx) < 3:
                     logger.warning(
@@ -362,6 +408,9 @@ def run_pick(
                         neighbor_flux_ratio=0.1,
                         inner_exclusion=max(float(half), 2.0 * auto_params.fwhm),
                         cutout_half=half,
+                        all_snr=snrs,
+                        noise_flux_ratio=cfg.neighbor_noise_flux_ratio,
+                        noise_min_snr=cfg.neighbor_noise_min_snr,
                     )
                     if len(faint_sel) > len(sel_idx):
                         sel_idx = faint_sel
@@ -390,6 +439,9 @@ def run_pick(
                     neighbor_flux_ratio=0.5,
                     inner_exclusion=relaxed_inner,
                     cutout_half=half,
+                    all_snr=snrs,
+                    noise_flux_ratio=cfg.neighbor_noise_flux_ratio,
+                    noise_min_snr=cfg.neighbor_noise_min_snr,
                 )
                 if len(crowd_sel) > len(best_sel):
                     best_sel = crowd_sel

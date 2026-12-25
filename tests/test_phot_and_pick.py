@@ -360,3 +360,93 @@ def test_pick_crowded_fallback_vetoes_companion_inside_stamp():
     assert (r_out - r_in) >= 4.0
     loc_bkg, loc_n = measure_local_annulus_sky(grad, np.array([[64.0, 64.0]]), r_in, r_out, 50.0)
     assert np.isfinite(loc_n[0]) and loc_n[0] >= 20 and abs(loc_bkg[0] - 150.0) < 5.0
+
+
+def test_pick_resilience_under_deep_noise_flooding():
+    shape = (360, 360)
+    yy, xx = np.mgrid[: shape[0], : shape[1]]
+    fwhm = 3.0
+    sigma_psf = fwhm / 2.354820045
+    sky = 100.0
+    rng = np.random.default_rng(73)
+    image = rng.normal(sky, 1.5, size=shape)
+
+    def _inject(xc: float, yc: float, flux: float) -> None:
+        p = np.exp(-((xx - xc) ** 2 + (yy - yc) ** 2) / (2.0 * sigma_psf**2))
+        image[:] += flux * (p / np.sum(p))
+
+    bright_stars = [(40.0 + 68.0 * (k % 5), 45.0 + 70.0 * (k // 5), 25000.0) for k in range(10)]
+    for xc, yc, flx in bright_stars:
+        _inject(xc, yc, flx)
+
+    blended_pairs = [
+        ((70.0, 260.0, 25000.0), (76.0, 260.0, 12000.0)),
+        ((230.0, 265.0, 25000.0), (235.0, 270.0, 6000.0)),
+    ]
+    for s1, s2 in blended_pairs:
+        _inject(*s1)
+        _inject(*s2)
+
+    from neural_daophot.auto_params import AutoParams
+
+    ap = AutoParams(
+        fwhm=fwhm,
+        sky=sky,
+        sigma=1.5,
+        datamin=sky - 6.0 * 1.5,
+        datamax=55000.0,
+        detection_threshold=3.0,
+        saturation=65000.0,
+        gain=2.0,
+        readnoise=3.0,
+        n_initial_sources=14,
+        param_sources={},
+    )
+
+    real_rows = [
+        *bright_stars,
+        blended_pairs[0][0],
+        blended_pairs[0][1],
+        blended_pairs[1][0],
+        blended_pairs[1][1],
+    ]
+    find_tbl = Table(
+        {
+            "xcenter": [r[0] for r in real_rows],
+            "ycenter": [r[1] for r in real_rows],
+        }
+    )
+    daomag = run_phot(image, find_tbl, ap, config=PhotConfig(), save_plot=False)
+
+    # Flood daomag with 100 faint 2-3 sigma noise detections inside min_separation (3..18 px)
+    angles = np.linspace(0.0, 2.0 * np.pi, 10, endpoint=False)
+    for k, (bx, by, _) in enumerate(bright_stars):
+        for j in range(10):
+            r = 4.0 + 1.4 * j
+            ang = angles[(k + j) % len(angles)]
+            nx = float(bx + r * np.cos(ang))
+            ny = float(by + r * np.sin(ang))
+            snr_noise = 2.0 + 0.1 * j  # 2.0 .. 2.9 sigma
+            daomag.add_row(
+                {
+                    "xcenter": nx,
+                    "ycenter": ny,
+                    "aperture_sum": sky * 28.0 + 15.0 * snr_noise,
+                    "aperture_sum_bkgsub": 15.0 * snr_noise,
+                    "bkg_sum": sky * 28.0,
+                    "mag_inst": 22.5,
+                    "mag_err": 0.4,
+                    "snr": snr_noise,
+                }
+            )
+
+    picked = run_pick(
+        image,
+        daomag,
+        auto_params=ap,
+        config=PickConfig(stamp_size=21, min_separation=20.0, max_stars=30),
+    )
+    assert len(picked) == 10
+    for s1, s2 in blended_pairs:
+        assert np.all(np.hypot(picked["xcenter"] - s1[0], picked["ycenter"] - s1[1]) > 3.0)
+        assert np.all(np.hypot(picked["xcenter"] - s2[0], picked["ycenter"] - s2[1]) > 3.0)

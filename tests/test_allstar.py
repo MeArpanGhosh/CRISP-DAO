@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import time
+
 import numpy as np
 import photutils.psf as ppsf
 from astropy.table import Table
@@ -12,11 +15,26 @@ from neural_daophot.allstar import (
     _run_iterative_photutils,
     run_allstar,
 )
+from neural_daophot.apcorr import run_aperture_correction
 from neural_daophot.auto_params import AutoParams
 from neural_daophot.cli import _config_from_args, build_parser
-from neural_daophot.config import AllstarConfig
+from neural_daophot.config import (
+    AllstarConfig,
+    ApcorrConfig,
+    FindConfig,
+    PhotConfig,
+    PickConfig,
+    PipelineConfig,
+)
+from neural_daophot.find import run_find
 from neural_daophot.neural_epsf import make_oversampled_moffat, oversampled_psf_to_photutils_epsf
-from neural_daophot.psf import build_static_photutils_model
+from neural_daophot.phot import run_phot
+from neural_daophot.pick import calculate_star_morphology, run_pick
+from neural_daophot.psf import (
+    build_safe_source_grouper,
+    build_static_photutils_model,
+    prepare_fit_inputs,
+)
 
 
 def _make_allstar_fixture(shape: tuple[int, int] = (96, 96)):
@@ -44,7 +62,7 @@ def _make_allstar_fixture(shape: tuple[int, int] = (96, 96)):
     return img, xx, yy, psf_model, auto_params
 
 
-def test_allstar_quarantines_diverged_iter1_and_refits_iter2_companion():
+def test_allstar_quarantines_diverged_iter1_and_refits_iter2_companion(tmp_path):
     img, xx, yy, psf_model, auto_params = _make_allstar_fixture()
     # Two clean primaries (one blended with an unseeded companion at ~4.8 px) + 1 bad hole seed
     stars = [
@@ -72,29 +90,35 @@ def test_allstar_quarantines_diverged_iter1_and_refits_iter2_companion():
         auto_params=auto_params,
         config=AllstarConfig(niters=2, zero_point=25.0),
         stamp_size=15,
+        output_base=str(tmp_path / "quar"),
     )
 
-    # All 3 initial guesses + 1 newly found companion = 4 rows; failed hole is quarantined & flagged
-    assert len(tab) == 4
-    n_finite = int(np.sum(np.isfinite(tab["mag_inst"])))
-    assert n_finite == 3
-    bad_rows = tab[~np.isfinite(tab["mag_inst"])]
-    assert len(bad_rows) == 1
-    assert int(bad_rows["niter"][0]) == 1
+    # All 3 valid detections are returned cleanly while failed hole is written to rejected CSV
+    assert len(tab) == 3
+    assert bool(np.all(np.isfinite(tab["mag_inst"])))
+    assert int(tab.meta["rejected_count"]) == 1
 
-    good = tab[np.isfinite(tab["mag_inst"])]
-    d_comp = np.hypot(good["xcenter"] - 68.2, good["ycenter"] - 64.3)
+    phot_tbl = Table.read(tmp_path / "quar_allstar_photometry.csv", format="csv")
+    assert len(phot_tbl) == 3
+    assert bool(np.all(np.isfinite(phot_tbl["mag_inst"])))
+
+    rej_tbl = Table.read(tmp_path / "quar_allstar_rejected.csv", format="csv")
+    assert len(rej_tbl) == 1
+    assert int(rej_tbl["niter"][0]) == 1
+    assert not np.isfinite(float(rej_tbl["mag_inst"][0]))
+
+    d_comp = np.hypot(tab["xcenter"] - 68.2, tab["ycenter"] - 64.3)
     comp_idx = int(np.argmin(d_comp))
     assert float(d_comp[comp_idx]) < 0.7
-    assert int(good["niter"][comp_idx]) == 2
+    assert int(tab["niter"][comp_idx]) == 2
     true_comp_mag = 25.0 - 2.5 * np.log10(6000.0)
-    assert abs(float(good["mag_inst"][comp_idx]) - true_comp_mag) < 0.25
+    assert abs(float(tab["mag_inst"][comp_idx]) - true_comp_mag) < 0.25
 
-    d_pri = np.hypot(good["xcenter"] - 64.0, good["ycenter"] - 62.0)
+    d_pri = np.hypot(tab["xcenter"] - 64.0, tab["ycenter"] - 62.0)
     pri_idx = int(np.argmin(d_pri))
-    assert int(good["niter"][pri_idx]) == 1
+    assert int(tab["niter"][pri_idx]) == 1
     true_pri_mag = 25.0 - 2.5 * np.log10(24000.0)
-    assert abs(float(good["mag_inst"][pri_idx]) - true_pri_mag) < 0.1
+    assert abs(float(tab["mag_inst"][pri_idx]) - true_pri_mag) < 0.1
 
     # Also check synthetic ID-tracked survivor + quarantine handling with reordered PSFPhotometry
     orig_phot = ppsf.PSFPhotometry
@@ -118,6 +142,7 @@ def test_allstar_quarantines_diverged_iter1_and_refits_iter2_companion():
             auto_params=auto_params,
             config=AllstarConfig(niters=2, zero_point=25.0),
             stamp_size=15,
+            output_base=str(tmp_path / "reord"),
         )
     finally:
         allstar_mod.ppsf.PSFPhotometry = orig_phot
@@ -126,9 +151,11 @@ def test_allstar_quarantines_diverged_iter1_and_refits_iter2_companion():
     assert len(call_ids) == 2
     assert set(call_ids[0]) == {1, 2, 3}
     assert set(call_ids[1]) == {1, 2, 4}
-    good_reord = reordered_tab[np.isfinite(reordered_tab["mag_inst"])]
-    assert int(np.sum(good_reord["niter"] == 1)) == 2
-    assert int(np.sum(good_reord["niter"] == 2)) == 1
+    assert len(reordered_tab) == 3
+    assert bool(np.all(np.isfinite(reordered_tab["mag_inst"])))
+    assert int(reordered_tab.meta["rejected_count"]) == 1
+    assert int(np.sum(reordered_tab["niter"] == 1)) == 2
+    assert int(np.sum(reordered_tab["niter"] == 2)) == 1
     assert np.isfinite(resid[28, 26])
 
 
@@ -462,3 +489,560 @@ def test_allstar_no_local_sky_cli_flag_disables_local_sky():
     assert opt_out_cfg.allstar.local_sky is False
     assert opt_out_cfg.allstar.annulus_r_in_fwhm_mult == opt_out_cfg.phot.annulus_r_in_fwhm_mult
     assert opt_out_cfg.allstar.annulus_r_out_offset == opt_out_cfg.phot.annulus_r_out_offset
+
+
+def test_close_pair_detection_and_isolation_audits():
+    shape = (180, 180)
+    stamp, ovs = 15, 2
+    fwhm = 3.0
+    sky, sigma = 100.0, 2.0
+    psf_over = make_oversampled_moffat(stamp, ovs, alpha=2.2, beta=3.0)
+    psf_model = build_static_photutils_model(oversampled_psf_to_photutils_epsf(psf_over, ovs), ovs)
+    yy, xx = np.mgrid[: shape[0], : shape[1]]
+    rng = np.random.default_rng(17)
+    img = rng.normal(sky, sigma, size=shape)
+
+    # 4 isolated bright references + 1 close pair at 4.6 px (1.53 * FWHM)
+    isolated = [
+        (30.0, 30.0, 22000.0),
+        (145.0, 32.0, 21000.0),
+        (32.0, 145.0, 20000.0),
+        (145.0, 145.0, 19000.0),
+    ]
+    pair_1 = (90.0, 90.0, 9500.0)
+    pair_2 = (94.6, 90.0, 7500.0)
+    for xc, yc, flux in [*isolated, pair_1, pair_2]:
+        img += np.asarray(psf_model.evaluate(xx, yy, flux, xc, yc), dtype=float)
+
+    ap = AutoParams(
+        fwhm=fwhm,
+        sky=sky,
+        sigma=sigma,
+        datamin=sky - 3.0 * sigma,
+        datamax=55000.0,
+        detection_threshold=5.0 * sigma,
+        saturation=65000.0,
+        gain=2.0,
+        readnoise=3.0,
+        n_initial_sources=6,
+        param_sources={},
+    )
+
+    find_default = run_find(img, auto_params=ap, config=FindConfig(min_separation_fwhm=0.75))
+    find_old_sep = run_find(img, auto_params=ap, config=FindConfig(min_separation_fwhm=2.5))
+
+    def _pair_hits(tab):
+        d1 = np.hypot(tab["xcenter"] - pair_1[0], tab["ycenter"] - pair_1[1])
+        d2 = np.hypot(tab["xcenter"] - pair_2[0], tab["ycenter"] - pair_2[1])
+        return (len(d1) > 0 and float(np.min(d1)) < 1.0), (len(d2) > 0 and float(np.min(d2)) < 1.0)
+
+    assert _pair_hits(find_default) == (True, True)
+    assert _pair_hits(find_old_sep) == (True, False)
+
+    daomag = run_phot(img, find_table=find_default, auto_params=ap, config=PhotConfig())
+    pick_tbl = run_pick(img, daomag_table=daomag, auto_params=ap, config=PickConfig())
+    assert len(pick_tbl) >= 3
+    for px, py in (pair_1[:2], pair_2[:2]):
+        d_pick = np.hypot(
+            np.asarray(pick_tbl["xcenter"], dtype=float) - px,
+            np.asarray(pick_tbl["ycenter"], dtype=float) - py,
+        )
+        assert float(np.min(d_pick)) > 15.0
+
+    als_tab, _ = run_allstar(
+        data=img,
+        daomag_table=daomag,
+        psf_model=psf_model,
+        auto_params=ap,
+        config=AllstarConfig(niters=3, min_separation_fwhm=0.75),
+        stamp_size=stamp,
+    )
+    for tx, ty, tf in (*isolated, pair_1, pair_2):
+        dists = np.hypot(als_tab["xcenter"] - tx, als_tab["ycenter"] - ty)
+        idx = int(np.argmin(dists))
+        assert float(dists[idx]) < 0.45
+        assert np.isclose(float(als_tab["flux_fit"][idx]), tf, rtol=0.12)
+
+    apcorr_res = run_aperture_correction(
+        data=img,
+        daomag_table=daomag,
+        auto_params=ap,
+        allstar_table=als_tab,
+        pick_table=pick_tbl,
+    )
+    assert 3 <= apcorr_res["n_cog_stars"] <= 4
+    assert np.isfinite(apcorr_res["delta_m_cog"])
+
+    # Bounded SourceGrouper keeps mega-clumps <= max_group_size while defaulting to exact grouping
+    chain_x = np.linspace(10.0, 90.0, 20)
+    chain_y = np.full(20, 50.0)
+    unbounded = build_safe_source_grouper(8.0)(chain_x, chain_y)
+    bounded = build_safe_source_grouper(8.0, max_group_size=6)(chain_x, chain_y)
+    assert len(np.unique(unbounded)) == 1
+    assert np.max(np.bincount(bounded)[1:]) <= 6
+
+
+def test_allstar_faint_wing_companion_and_bright_ghost_guard():
+    shape = (120, 120)
+    stamp, ovs = 15, 2
+    fwhm = 3.0
+    sky, sigma = 100.0, 2.0
+    psf_over = make_oversampled_moffat(stamp, ovs, alpha=2.0, beta=3.0)
+    psf_model = build_static_photutils_model(oversampled_psf_to_photutils_epsf(psf_over, ovs), ovs)
+    yy, xx = np.mgrid[: shape[0], : shape[1]]
+    rng = np.random.default_rng(31)
+    img = rng.normal(sky, sigma, size=shape)
+
+    # Primary + unseeded faint wing companion at ~1.78 * FWHM
+    primary = (72.0, 68.0, 35000.0)
+    wing_comp = (77.2, 69.2, 1800.0)
+    # Very bright primary + weak (<4% peak) mismatch ghost inside < 1.0 * FWHM
+    ultra_bright = (32.0, 34.0, 120000.0)
+    img += np.asarray(psf_model.evaluate(xx, yy, primary[2], primary[0], primary[1]), dtype=float)
+    img += np.asarray(
+        psf_model.evaluate(xx, yy, wing_comp[2], wing_comp[0], wing_comp[1]), dtype=float
+    )
+    img += np.asarray(
+        psf_model.evaluate(xx, yy, ultra_bright[2], ultra_bright[0], ultra_bright[1]), dtype=float
+    )
+    # Inject a weak PSF mismatch ghost (peak ~ 140 ADU < 4% of ultra_bright core) at d = 2.6 px
+    img += 140.0 * np.exp(-((xx - 34.6) ** 2 + (yy - 34.0) ** 2) / (2.0 * 1.1**2))
+
+    ap = AutoParams(
+        fwhm=fwhm,
+        sky=sky,
+        sigma=sigma,
+        datamin=sky - 3.0 * sigma,
+        datamax=55000.0,
+        detection_threshold=5.0 * sigma,
+        saturation=65000.0,
+        gain=2.0,
+        readnoise=3.0,
+        n_initial_sources=2,
+        param_sources={},
+    )
+    daomag = Table(
+        {
+            "xcenter": [primary[0], ultra_bright[0]],
+            "ycenter": [primary[1], ultra_bright[1]],
+            "aperture_sum_bkgsub": [primary[2], ultra_bright[2]],
+        }
+    )
+
+    tab, _ = run_allstar(
+        data=img,
+        daomag_table=daomag,
+        psf_model=psf_model,
+        auto_params=ap,
+        config=AllstarConfig(niters=3, min_separation_fwhm=0.75),
+        stamp_size=stamp,
+    )
+
+    xf = np.asarray(tab["xcenter"], dtype=float)
+    yf = np.asarray(tab["ycenter"], dtype=float)
+
+    # Wing companion recovered on iter 2 and jointly refitted accurately
+    d_comp = np.hypot(xf - wing_comp[0], yf - wing_comp[1])
+    comp_idx = int(np.argmin(d_comp))
+    assert float(d_comp[comp_idx]) < 0.45
+    assert int(tab["niter"][comp_idx]) == 2
+    assert np.isclose(float(tab["flux_fit"][comp_idx]), wing_comp[2], rtol=0.15)
+
+    # Ultra-bright star does not spuriously multiply into its weak <1 FWHM wing ghost
+    near_ultra = np.hypot(xf - ultra_bright[0], yf - ultra_bright[1]) < 4.0
+    assert int(np.sum(near_ultra)) == 1
+    assert len(tab) == 3
+
+
+def test_percolated_dense_cluster_respects_max_group_size_and_runtime(caplog):
+    shape = (110, 140)
+    stamp, ovs = 15, 2
+    fwhm = 3.0
+    sky, sigma = 100.0, 2.0
+    psf_over = make_oversampled_moffat(stamp, ovs, alpha=1.8, beta=3.0)
+    psf_model = build_static_photutils_model(oversampled_psf_to_photutils_epsf(psf_over, ovs), ovs)
+    yy, xx = np.mgrid[: shape[0], : shape[1]]
+    img = np.random.default_rng(55).normal(sky, sigma, size=shape)
+
+    gx, gy = np.meshgrid(np.arange(24.0, 104.0, 4.0), np.arange(24.0, 64.0, 4.0))
+    pts_x = gx.ravel()
+    pts_y = gy.ravel()
+    assert len(pts_x) == 200
+
+    # Verify PCA bisection deterministically splits a single percolated mega-group <= cap
+    grouping_radius = 2.0 * fwhm  # 6.0 px > 4.0 px spacing -> 1 connected component of 200
+    assert len(np.unique(build_safe_source_grouper(grouping_radius)(pts_x, pts_y))) == 1
+    capped_a = build_safe_source_grouper(grouping_radius, max_group_size=12)(pts_x, pts_y)
+    capped_b = build_safe_source_grouper(grouping_radius, max_group_size=12)(pts_x, pts_y)
+    assert np.array_equal(capped_a, capped_b)
+    assert int(np.max(np.bincount(capped_a)[1:])) <= 12
+    assert len(np.unique(capped_a)) >= 17
+
+    # CLI --max-group-size propagates cleanly to Psf and Allstar configs
+    parsed_cfg = _config_from_args(
+        build_parser().parse_args(["dummy.fits", "--max-group-size", "12"])
+    )
+    assert parsed_cfg.psf.max_group_size == 12
+    assert parsed_cfg.allstar.max_group_size == 12
+
+    for xc, yc in zip(pts_x, pts_y, strict=True):
+        img += np.asarray(psf_model.evaluate(xx, yy, 2500.0, float(xc), float(yc)), dtype=float)
+
+    ap = AutoParams(
+        fwhm=fwhm,
+        sky=sky,
+        sigma=sigma,
+        datamin=sky - 3.0 * sigma,
+        datamax=55000.0,
+        detection_threshold=5.0 * sigma,
+        saturation=65000.0,
+        gain=2.0,
+        readnoise=3.0,
+        n_initial_sources=200,
+        param_sources={},
+    )
+    daomag = Table(
+        {
+            "xcenter": pts_x,
+            "ycenter": pts_y,
+            "aperture_sum_bkgsub": np.full(200, 2200.0),
+            "mag_inst": np.full(200, 16.6),
+            "snr": np.full(200, 25.0),
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger="neural_daophot"):
+        t0 = time.perf_counter()
+        tab, _ = run_allstar(
+            data=img,
+            daomag_table=daomag,
+            psf_model=psf_model,
+            auto_params=ap,
+            config=AllstarConfig(niters=1, max_group_size=12),
+            stamp_size=stamp,
+        )
+        elapsed = time.perf_counter() - t0
+
+    assert elapsed < 20.0
+    assert len(tab) == 200
+    assert int(np.max(np.bincount(np.asarray(tab["group_id"], dtype=int))[1:])) <= 12
+    info_msgs = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.INFO]
+    assert any(
+        "200 source(s)" in msg
+        and "group(s)" in msg
+        and "max=12" in msg
+        and "p95=" in msg
+        and "cap=12" in msg
+        for msg in info_msgs
+    )
+
+
+def test_prepare_fit_inputs_filters_invalid_and_low_snr_phot_junk():
+    tbl = Table(
+        {
+            "xcenter": [30.0, 34.5, 50.0, 60.0, 70.0, 80.0],
+            "ycenter": [30.0, 30.0, 50.0, 50.0, 50.0, 50.0],
+            "aperture_sum_bkgsub": [5000.0, 2200.0, -40.0, 0.0, 15.0, 2000.0],
+            "mag_inst": [15.7, 16.6, np.nan, np.nan, 22.0, np.nan],
+            "snr": [45.0, 22.0, -2.0, 0.0, 0.4, 15.0],
+        }
+    )
+    init = prepare_fit_inputs(tbl, (100, 100), fit_size=7, min_fit_snr=1.0)
+    # Only the two valid positive-flux, finite-mag, SNR >= 1.0 blended pair components survive
+    assert len(init) == 2
+    assert np.allclose(np.asarray(init["x_0"], dtype=float), [30.0, 34.5])
+
+
+def test_allstar_dense_crowded_cluster_max_group_size_8_fast():
+    default_als = AllstarConfig()
+    default_pipe = PipelineConfig()
+    assert default_als.max_group_size == 8
+    assert default_als.fitter_maxiters == 60
+    assert default_pipe.psf.max_group_size == 8
+    assert default_pipe.psf.fitter_maxiters == 60
+
+    img, xx, yy, psf_model, auto_params = _make_allstar_fixture(shape=(140, 140))
+    rng = np.random.default_rng(77)
+    gx, gy = np.meshgrid(np.linspace(30.0, 90.2, 15), np.linspace(30.0, 68.7, 10))
+    xs = gx.ravel() + rng.uniform(-0.35, 0.35, size=150)
+    ys = gy.ravel() + rng.uniform(-0.35, 0.35, size=150)
+    fluxes = np.full(150, 10000.0, dtype=float)
+    for xc, yc, flx in zip(xs, ys, fluxes, strict=True):
+        img += np.asarray(psf_model.evaluate(xx, yy, float(flx), float(xc), float(yc)), dtype=float)
+
+    gids = build_safe_source_grouper(2.0 * auto_params.fwhm, max_group_size=8)(xs, ys)
+    _, counts = np.unique(gids, return_counts=True)
+    assert len(counts) >= 19
+    assert int(counts.max()) <= 8
+
+    daomag = Table(
+        {
+            "xcenter": xs,
+            "ycenter": ys,
+            "aperture_sum_bkgsub": fluxes * rng.uniform(0.9, 1.1, size=150),
+        }
+    )
+
+    t0 = time.perf_counter()
+    tab, _ = run_allstar(
+        data=img,
+        daomag_table=daomag,
+        psf_model=psf_model,
+        auto_params=auto_params,
+        config=AllstarConfig(niters=1, max_group_size=8, fitter_maxiters=60, zero_point=25.0),
+        stamp_size=15,
+    )
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 20.0
+    assert len(tab) >= 145
+    assert bool(np.all(np.isfinite(tab["mag_inst"])))
+
+
+def test_allstar_protects_bright_core_from_splitting_while_recovering_companion(tmp_path):
+    shape = (160, 160)
+    stamp, ovs = 15, 2
+    fwhm = 3.0
+    sky, sigma = 100.0, 2.0
+    psf_nom = make_oversampled_moffat(stamp, ovs, alpha=1.8, beta=3.0)
+    psf_pert = make_oversampled_moffat(stamp, ovs, alpha=1.8 * 1.05, beta=3.0)
+    model_nom = build_static_photutils_model(oversampled_psf_to_photutils_epsf(psf_nom, ovs), ovs)
+    model_pert = build_static_photutils_model(oversampled_psf_to_photutils_epsf(psf_pert, ovs), ovs)
+
+    yy, xx = np.mgrid[: shape[0], : shape[1]]
+    rng = np.random.default_rng(515)
+    img = rng.normal(sky, sigma, size=shape)
+
+    bright = (60.3, 60.4, 90000.0)
+    companion = (60.3 + 2.0 * fwhm, 60.4, 4500.0)
+    isolated = [
+        (25.0, 25.0, 30000.0),
+        (130.0, 30.0, 30000.0),
+        (30.0, 130.0, 30000.0),
+    ]
+    img += np.asarray(model_pert.evaluate(xx, yy, bright[2], bright[0], bright[1]), dtype=float)
+    img += np.asarray(
+        model_nom.evaluate(xx, yy, companion[2], companion[0], companion[1]), dtype=float
+    )
+    for ix, iy, iflux in isolated:
+        img += np.asarray(model_nom.evaluate(xx, yy, iflux, ix, iy), dtype=float)
+
+    ap = AutoParams(
+        fwhm=fwhm,
+        sky=sky,
+        sigma=sigma,
+        datamin=sky - 3.0 * sigma,
+        datamax=60000.0,
+        detection_threshold=4.0 * sigma,
+        saturation=65000.0,
+        gain=1.0,
+        readnoise=2.0,
+        n_initial_sources=4,
+        param_sources={},
+    )
+    seeded = [bright, *isolated]
+    seed_find = Table(
+        {
+            "id": np.arange(1, len(seeded) + 1),
+            "xcenter": [s[0] for s in seeded],
+            "ycenter": [s[1] for s in seeded],
+        }
+    )
+    daomag = run_phot(img, find_table=seed_find, auto_params=ap, config=PhotConfig(zero_point=25.0))
+    pick_tbl = run_pick(img, daomag_table=daomag, auto_params=ap, config=PickConfig())
+
+    als_tab, _ = run_allstar(
+        data=img,
+        daomag_table=daomag,
+        psf_model=model_nom,
+        auto_params=ap,
+        config=AllstarConfig(niters=2, zero_point=25.0),
+        stamp_size=stamp,
+        output_base=str(tmp_path / "core"),
+    )
+
+    d_core = np.hypot(als_tab["xcenter"] - bright[0], als_tab["ycenter"] - bright[1])
+    near_core_idx = np.where(d_core < 1.0 * fwhm)[0]
+    assert len(near_core_idx) == 1
+    assert int(als_tab["niter"][near_core_idx[0]]) == 1
+    true_bright_mag = 25.0 - 2.5 * np.log10(bright[2])
+    assert abs(float(als_tab["mag_inst"][near_core_idx[0]]) - true_bright_mag) < 0.05
+
+    d_comp = np.hypot(als_tab["xcenter"] - companion[0], als_tab["ycenter"] - companion[1])
+    comp_idx = int(np.argmin(d_comp))
+    assert float(d_comp[comp_idx]) < 0.7
+    assert int(als_tab["niter"][comp_idx]) == 2
+    true_comp_mag = 25.0 - 2.5 * np.log10(companion[2])
+    assert abs(float(als_tab["mag_inst"][comp_idx]) - true_comp_mag) < 0.25
+
+    apcorr_res = run_aperture_correction(
+        data=img,
+        daomag_table=daomag,
+        auto_params=ap,
+        config=ApcorrConfig(enabled=True),
+        allstar_table=als_tab,
+        pick_table=pick_tbl,
+        output_base=str(tmp_path / "core"),
+    )
+    assert apcorr_res["sigma_cog"] < 0.04
+    assert apcorr_res["sigma_ap_psf"] < 0.04
+    assert float(np.median(als_tab["mag_apcorr_err"])) < 0.05
+
+
+def test_sharpness_guard_and_allstar_rejected_csv_split(tmp_path):
+    # Guarded sharpness never explodes to +-1e4/1e5 when surrounding denominator is <= 0 or tiny
+    flat_neg_ring = np.full((15, 15), 100.0, dtype=float)
+    flat_neg_ring[7, 7] = 100.5
+    sharp_zero, _ = calculate_star_morphology(flat_neg_ring, border=3)
+    assert np.isnan(sharp_zero)
+
+    noisy_tiny_denom = np.full((15, 15), 100.0, dtype=float)
+    noisy_tiny_denom[:3, ::2] = 105.0
+    noisy_tiny_denom[:3, 1::2] = 95.0
+    noisy_tiny_denom[6:9, 6:9] = 100.0 + 1e-5
+    noisy_tiny_denom[7, 7] = 102.0
+    sharp_tiny, _ = calculate_star_morphology(noisy_tiny_denom, border=3)
+    assert np.isnan(sharp_tiny)
+
+    psf_over = make_oversampled_moffat(15, 2, alpha=1.8, beta=3.0)
+    model = build_static_photutils_model(oversampled_psf_to_photutils_epsf(psf_over, 2), 2)
+    yy, xx = np.mgrid[:15, :15]
+    valid_cutout = 100.0 + np.asarray(model.evaluate(xx, yy, 10000.0, 7.0, 7.0), dtype=float)
+    sharp_ok, _ = calculate_star_morphology(valid_cutout, border=3)
+    assert np.isfinite(sharp_ok)
+    assert 0.1 < sharp_ok < 5.0
+
+    # Mixed ALLSTAR outcome: NaN magnitude + out-of-bounds rows go strictly to rejected CSV
+    img, xx_f, yy_f, psf_model, auto_params = _make_allstar_fixture()
+    stars = [
+        (26.0, 26.0, 18000.0),
+        (70.0, 70.0, 16000.0),
+        (45.0, 45.0, 5000.0),
+        (12.0, 48.0, 5000.0),
+    ]
+    for xc, yc, flx in stars:
+        img += np.asarray(psf_model.evaluate(xx_f, yy_f, flx, xc, yc), dtype=float)
+    daomag = Table(
+        {
+            "xcenter": [s[0] for s in stars],
+            "ycenter": [s[1] for s in stars],
+            "aperture_sum_bkgsub": [s[2] for s in stars],
+        }
+    )
+
+    orig_phot = ppsf.PSFPhotometry
+
+    class _MixedOutcomePhot(orig_phot):
+        def __call__(self, data, *, mask=None, error=None, init_params=None):
+            out = super().__call__(data, mask=mask, error=error, init_params=init_params)
+            flux_col = "flux_fit" if "flux_fit" in out.colnames else "flux"
+            x_col = "x_fit" if "x_fit" in out.colnames else "xcenter"
+            y_col = "y_fit" if "y_fit" in out.colnames else "ycenter"
+            if "id" in out.colnames:
+                mask_zero = np.asarray(out["id"], dtype=int) == 3
+                mask_oob = np.asarray(out["id"], dtype=int) == 4
+            else:
+                mask_zero = np.arange(len(out)) == 2
+                mask_oob = np.arange(len(out)) == 3
+            out[flux_col][mask_zero] = 0.0
+            out[x_col][mask_oob] = -2.5
+            out[y_col][mask_oob] = 48.0
+            return out
+
+    allstar_mod.ppsf.PSFPhotometry = _MixedOutcomePhot
+    try:
+        tab, _ = run_allstar(
+            data=img,
+            daomag_table=daomag,
+            psf_model=psf_model,
+            auto_params=auto_params,
+            config=AllstarConfig(niters=1, zero_point=25.0),
+            stamp_size=15,
+            output_base=str(tmp_path / "split"),
+        )
+    finally:
+        allstar_mod.ppsf.PSFPhotometry = orig_phot
+
+    assert len(tab) == 2
+    assert int(tab.meta["rejected_count"]) == 2
+    assert bool(np.all(np.isfinite(tab["mag_inst"])))
+
+    phot_tbl = Table.read(tmp_path / "split_allstar_photometry.csv", format="csv")
+    assert len(phot_tbl) == 2
+    assert bool(np.all(np.isfinite(phot_tbl["mag_inst"])))
+    xs_out = np.asarray(phot_tbl["xcenter"], dtype=float)
+    ys_out = np.asarray(phot_tbl["ycenter"], dtype=float)
+    assert bool(np.all((xs_out >= 0.0) & (xs_out <= 96.0) & (ys_out >= 0.0) & (ys_out <= 96.0)))
+    sharp_vals = np.asarray(phot_tbl["sharpness"], dtype=float)
+    finite_sharp = sharp_vals[np.isfinite(sharp_vals)]
+    assert bool(np.all(np.abs(finite_sharp) < 1e3))
+
+    rej_tbl = Table.read(tmp_path / "split_allstar_rejected.csv", format="csv")
+    assert len(rej_tbl) == 2
+    rej_mags = np.asarray(rej_tbl["mag_inst"], dtype=float)
+    rej_xs = np.asarray(rej_tbl["xcenter"], dtype=float)
+    assert int(np.sum(~np.isfinite(rej_mags))) == 1
+    assert int(np.sum(rej_xs < 0.0)) == 1
+
+
+def test_allstar_constructs_fresh_fitter_for_each_iteration():
+    img, xx, yy, psf_model, auto_params = _make_allstar_fixture()
+    stars = [
+        (26.4, 28.7, 22000.0),
+        (64.0, 62.0, 24000.0),
+        (68.2, 64.3, 6000.0),
+    ]
+    for xc, yc, flx in stars:
+        img += np.asarray(psf_model.evaluate(xx, yy, flx, xc, yc), dtype=float)
+
+    daomag = Table(
+        {
+            "xcenter": [26.4, 64.0],
+            "ycenter": [28.7, 62.0],
+            "aperture_sum_bkgsub": [21000.0, 24000.0],
+        }
+    )
+
+    orig_make_fitter = allstar_mod._make_psf_photometry_fitter
+    orig_call_fitter = allstar_mod._call_psf_photometry
+    created_ids: list[int] = []
+    called_ids: list[int] = []
+    invoke_counts: dict[int, int] = {}
+
+    def _spy_make_fitter(*args, **kwargs):
+        fitter = orig_make_fitter(*args, **kwargs)
+        fid = id(fitter)
+        created_ids.append(fid)
+        invoke_counts[fid] = 0
+        return fitter
+
+    def _spy_call_fitter(fitter, *args, **kwargs):
+        fid = id(fitter)
+        invoke_counts[fid] = invoke_counts.get(fid, 0) + 1
+        if invoke_counts[fid] > 1:
+            raise RuntimeError(f"Reused PSFPhotometry instance across iterations (id={fid})")
+        called_ids.append(fid)
+        return orig_call_fitter(fitter, *args, **kwargs)
+
+    allstar_mod._make_psf_photometry_fitter = _spy_make_fitter
+    allstar_mod._call_psf_photometry = _spy_call_fitter
+    try:
+        tab, _ = run_allstar(
+            data=img,
+            daomag_table=daomag,
+            psf_model=psf_model,
+            auto_params=auto_params,
+            config=AllstarConfig(niters=3, zero_point=25.0),
+            stamp_size=15,
+        )
+    finally:
+        allstar_mod._make_psf_photometry_fitter = orig_make_fitter
+        allstar_mod._call_psf_photometry = orig_call_fitter
+
+    assert len(created_ids) == 2
+    assert len(called_ids) == 2
+    assert len(set(called_ids)) == 2
+    assert created_ids == called_ids
+    assert len(tab) == 3
+    assert int(np.sum(tab["niter"] == 1)) == 2
+    assert int(np.sum(tab["niter"] == 2)) == 1
