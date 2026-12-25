@@ -7,6 +7,7 @@ import time
 
 import numpy as np
 import photutils.psf as ppsf
+import pytest
 from astropy.table import Table
 
 from neural_daophot import allstar as allstar_mod
@@ -769,9 +770,9 @@ def test_allstar_dense_crowded_cluster_max_group_size_8_fast():
     default_als = AllstarConfig()
     default_pipe = PipelineConfig()
     assert default_als.max_group_size == 8
-    assert default_als.fitter_maxiters == 80
+    assert default_als.fitter_maxiters == 200
     assert default_pipe.psf.max_group_size == 8
-    assert default_pipe.psf.fitter_maxiters == 80
+    assert default_pipe.psf.fitter_maxiters == 200
 
     img, xx, yy, psf_model, auto_params = _make_allstar_fixture(shape=(140, 140))
     rng = np.random.default_rng(77)
@@ -801,7 +802,7 @@ def test_allstar_dense_crowded_cluster_max_group_size_8_fast():
         daomag_table=daomag,
         psf_model=psf_model,
         auto_params=auto_params,
-        config=AllstarConfig(niters=1, max_group_size=8, fitter_maxiters=80, zero_point=25.0),
+        config=AllstarConfig(niters=1, max_group_size=8, fitter_maxiters=200, zero_point=25.0),
         stamp_size=15,
     )
     elapsed = time.perf_counter() - t0
@@ -1107,3 +1108,154 @@ def test_call_psf_photometry_normalizes_and_restores_noncontiguous_ids():
     assert list(res["id"]) == [4, 1, 2]
     assert np.allclose(res["flux_fit"], [4000.0, 1000.0, 2000.0])
     assert list(init["id"]) == [1, 2, 4]
+
+
+def test_allstar_flag8_gate_and_csv_flags_column(tmp_path, caplog):
+    default_cfg = AllstarConfig()
+    assert default_cfg.fitter_maxiters == 200
+    assert default_cfg.min_nonconv_snr == 5.0
+    assert default_cfg.max_nonconv_chi == 5.0
+    with pytest.raises(ValueError, match="min_nonconv_snr"):
+        AllstarConfig(min_nonconv_snr=-0.1)
+    with pytest.raises(ValueError, match="max_nonconv_chi"):
+        AllstarConfig(max_nonconv_chi=0.0)
+
+    parsed = _config_from_args(
+        build_parser().parse_args(
+            [
+                "dummy.fits",
+                "--fitter-maxiters",
+                "250",
+                "--min-nonconv-snr",
+                "6.5",
+                "--max-nonconv-chi",
+                "3.5",
+            ]
+        )
+    )
+    assert parsed.allstar.fitter_maxiters == 250
+    assert parsed.psf.fitter_maxiters == 250
+    assert parsed.allstar.min_nonconv_snr == 6.5
+    assert parsed.allstar.max_nonconv_chi == 3.5
+
+    img, xx, yy, psf_model, auto_params = _make_allstar_fixture(shape=(140, 140))
+    coords = [
+        (25.0, 25.0),
+        (70.0, 25.0),
+        (115.0, 25.0),
+        (25.0, 110.0),
+        (70.0, 110.0),
+        (115.0, 110.0),
+    ]
+    sim_fluxes = [1200.0, 15000.0, 1200.0, 15000.0, 15000.0, 15000.0]
+    for (xc, yc), flx in zip(coords, sim_fluxes, strict=True):
+        img += np.asarray(psf_model.evaluate(xx, yy, flx, xc, yc), dtype=float)
+
+    daomag = Table(
+        {
+            "xcenter": [c[0] for c in coords],
+            "ycenter": [c[1] for c in coords],
+            "aperture_sum_bkgsub": sim_fluxes,
+            "snr": [4.0, 50.0, 4.0, 50.0, 50.0, 50.0],
+        }
+    )
+
+    orig_phot = ppsf.PSFPhotometry
+
+    class _FlagSimPhot(orig_phot):
+        def __call__(self, data, *, mask=None, error=None, init_params=None):
+            out = super().__call__(data, mask=mask, error=error, init_params=init_params)
+            # Assign deterministic fluxes, errors, chi2, and Photutils flags by source row
+            out["flux_fit"] = np.array(sim_fluxes, dtype=float)
+            out["flux_err"] = np.array([340.0, 300.0, 400.0, 300.0, np.nan, np.nan], dtype=float)
+            out["reduced_chi2"] = np.array([1.1, 1.4, 1.2, 36.0, 1.2, 1.2], dtype=float)
+            out["flags"] = np.array([0, 8, 8, 8, 8 | 16, 16], dtype=int)
+            return out
+
+    allstar_mod.ppsf.PSFPhotometry = _FlagSimPhot
+    try:
+        with caplog.at_level(logging.INFO, logger="neural_daophot"):
+            valid_tab, resid_gate = run_allstar(
+                data=img,
+                daomag_table=daomag,
+                psf_model=psf_model,
+                auto_params=auto_params,
+                config=AllstarConfig(niters=1, zero_point=25.0),
+                stamp_size=15,
+                output_base=str(tmp_path / "fgate"),
+            )
+    finally:
+        allstar_mod.ppsf.PSFPhotometry = orig_phot
+
+    # Accepted: row 0 (flags=0 faint SNR~3.5), row 1 (flags=8 high-SNR low-chi), row 5 (flags=16)
+    assert len(valid_tab) == 3
+    assert int(valid_tab.meta["rejected_count"]) == 3
+    assert int(valid_tab.meta["nonconv_promoted"]) == 1
+    assert int(valid_tab.meta["nonconv_rejected"]) == 3
+
+    # Residual excludes rejected bit-8 rows while subtracting promoted bit-8 & flags=16 stars
+    assert abs(float(resid_gate[25, 70])) < 15.0
+    assert abs(float(resid_gate[110, 115])) < 15.0
+    assert float(resid_gate[25, 115]) > 40.0
+    assert float(resid_gate[110, 25]) > 500.0
+    assert float(resid_gate[110, 70]) > 500.0
+
+    phot_csv = Table.read(tmp_path / "fgate_allstar_photometry.csv", format="csv")
+    rej_csv = Table.read(tmp_path / "fgate_allstar_rejected.csv", format="csv")
+    assert "flags" in phot_csv.colnames and "flags" in rej_csv.colnames
+    assert phot_csv["flags"].dtype.kind in ("i", "u")
+    assert rej_csv["flags"].dtype.kind in ("i", "u")
+    assert sorted(int(v) for v in phot_csv["flags"]) == [0, 8, 16]
+    assert sorted(int(v) for v in rej_csv["flags"]) == [8, 8, 24]
+
+    faint_ok = phot_csv[np.asarray(phot_csv["flags"], dtype=int) == 0]
+    assert 3.0 < float(faint_ok["snr"][0]) < 5.0
+    nocov_ok = phot_csv[np.asarray(phot_csv["flags"], dtype=int) == 16]
+    assert np.isfinite(float(nocov_ok["mag_inst"][0]))
+    assert not np.isfinite(float(nocov_ok["mag_err"][0]))
+    assert not np.isfinite(float(nocov_ok["snr"][0]))
+
+    info_msgs = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.INFO]
+    assert any("1 promoted, 3 rejected" in msg for msg in info_msgs)
+
+    # Multi-iteration run: bit-8 in iter 1 survives into iter 2 joint refit (not quarantined)
+    seen_iter_counts: list[int] = []
+
+    class _Iter1Bit8ThenConvergedPhot(orig_phot):
+        def __call__(self, data, *, mask=None, error=None, init_params=None):
+            seen_iter_counts.append(len(init_params))
+            out = super().__call__(data, mask=mask, error=error, init_params=init_params)
+            if len(seen_iter_counts) == 1:
+                out["flags"] = np.full(len(out), 8, dtype=int)
+            else:
+                out["flags"] = np.zeros(len(out), dtype=int)
+            return out
+
+    # Isolated 2-primary + 1-companion frame so iter 2 runs on bit-8 survivors + 1 new companion
+    img_iter2, xx2, yy2, psf_model2, ap2 = _make_allstar_fixture(shape=(140, 140))
+    for xc, yc, flx in ((25.0, 25.0, 15000.0), (70.0, 25.0, 15000.0), (74.2, 27.3, 5500.0)):
+        img_iter2 += np.asarray(psf_model2.evaluate(xx2, yy2, flx, xc, yc), dtype=float)
+    dm_sub = Table(
+        {
+            "xcenter": [25.0, 70.0],
+            "ycenter": [25.0, 25.0],
+            "aperture_sum_bkgsub": [15000.0, 15000.0],
+            "snr": [50.0, 50.0],
+        }
+    )
+    allstar_mod.ppsf.PSFPhotometry = _Iter1Bit8ThenConvergedPhot
+    try:
+        tab_multi, _ = run_allstar(
+            data=img_iter2,
+            daomag_table=dm_sub,
+            psf_model=psf_model2,
+            auto_params=ap2,
+            config=AllstarConfig(niters=2, zero_point=25.0),
+            stamp_size=15,
+        )
+    finally:
+        allstar_mod.ppsf.PSFPhotometry = orig_phot
+
+    assert seen_iter_counts == [2, 3]
+    assert len(tab_multi) == 3
+    assert np.all(np.asarray(tab_multi["flags"], dtype=int) == 0)

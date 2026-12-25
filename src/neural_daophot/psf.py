@@ -50,6 +50,7 @@ PSF_CSV_COLUMNS = [
     "chi_squared",
     "sharpness",
     "snr",
+    "flags",
 ]
 
 
@@ -84,7 +85,18 @@ def resolve_fit_box_size(fwhm: float, mult: float = 2.5) -> int:
     return size
 
 
-FATAL_PHOTUTILS_FLAGS = 2 | 4 | 8 | 64 | 128 | 256 | 4096
+# Photutils 3.x fatal fit flags (excludes bit 1 partial-box, 8 no_convergence, 16 no_covariance,
+# and 32 param_near_bound; bit 8/16/32 gating is handled downstream).
+FATAL_PHOTUTILS_FLAGS = 2 | 4 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096
+
+
+def _extract_flags_array(tab: Table) -> np.ndarray | None:
+    """Return integer Photutils `flags` array from `tab`, or `None` if absent."""
+    if "flags" not in tab.colnames:
+        return None
+    col = tab["flags"]
+    raw = col.filled(0) if hasattr(col, "filled") else col
+    return np.asarray(raw, dtype=int)
 
 
 def _connected_components_within_radius(coords: np.ndarray, radius: float) -> np.ndarray:
@@ -675,8 +687,9 @@ def populate_psf_catalog_metrics(
     yf_arr = np.asarray(result_tab["ycenter"], dtype=float)
     ff_arr = np.asarray(result_tab["flux_fit"], dtype=float)
     accepted_fit = np.isfinite(xf_arr) & np.isfinite(yf_arr) & np.isfinite(ff_arr) & (ff_arr > 0)
-    if "flags" in result_tab.colnames:
-        accepted_fit &= (np.asarray(result_tab["flags"], dtype=int) & FATAL_PHOTUTILS_FLAGS) == 0
+    flags_arr = _extract_flags_array(result_tab)
+    if flags_arr is not None:
+        accepted_fit &= (flags_arr & FATAL_PHOTUTILS_FLAGS) == 0
 
     for i, row in enumerate(result_tab):
         xc = float(row["xcenter"])
@@ -781,11 +794,17 @@ def populate_psf_catalog_metrics(
         use_fitted = np.isfinite(fitted_err) & (fitted_err > 0)
         psf_flux_err = np.where(use_fitted, fitted_err, fallback_err)
     else:
-        psf_flux_err = fallback_err
+        psf_flux_err = fallback_err.copy()
+
+    if flags_arr is not None:
+        # Bit 16 (no_covariance): keep valid flux/mag_inst intact, but do not synthesize errors.
+        no_cov = (flags_arr & 16) != 0
+        if np.any(no_cov):
+            psf_flux_err = np.asarray(psf_flux_err, dtype=float).copy()
+            psf_flux_err[no_cov] = np.nan
+
     mag_inst, mag_err, snr = fluxes_to_mag_and_err(psf_flux, psf_flux_err, zero_point=zero_point)
-    if "flags" in result_tab.colnames:
-        flags_arr = np.asarray(result_tab["flags"], dtype=int)
-        # Invalidate fatal/out-of-region/non-convergent Photutils flags
+    if flags_arr is not None:
         suspect = (flags_arr & FATAL_PHOTUTILS_FLAGS) != 0
         if np.any(suspect):
             mag_inst = mag_inst.copy()
@@ -831,8 +850,8 @@ def build_accepted_residual_image(
     yf = np.asarray(res_tab[y_col], dtype=float)
     ff = np.asarray(res_tab[f_col], dtype=float)
     accepted = np.isfinite(xf) & np.isfinite(yf) & np.isfinite(ff) & (ff > 0)
-    if "flags" in res_tab.colnames:
-        flags_arr = np.asarray(res_tab["flags"], dtype=int)
+    flags_arr = _extract_flags_array(res_tab)
+    if flags_arr is not None:
         accepted &= (flags_arr & FATAL_PHOTUTILS_FLAGS) == 0
     if np.all(accepted) and fallback_residual is not None:
         return np.asarray(fallback_residual, dtype=np.float64)
@@ -882,7 +901,7 @@ def _run_single_pass_photutils(
     stamp_size: int,
     fwhm: float = 3.0,
     max_group_size: int = 8,
-    fitter_maxiters: int = 80,
+    fitter_maxiters: int = 200,
 ) -> tuple[Table, np.ndarray | None]:
     """Run single-pass PSF photometry and return results plus joint residual image."""
     fitshape = (fit_size, fit_size)
@@ -1185,7 +1204,7 @@ def run_psf(
 
     psf_table = Table()
     for col in PSF_CSV_COLUMNS + ["flux_fit", "flux_err"]:
-        psf_table[col] = np.array([], dtype=float)
+        psf_table[col] = np.array([], dtype=int if col == "flags" else float)
 
     if cfg.fit_all_sources:
         fit_size = resolve_fit_box_size(auto_params.fwhm, mult=cfg.fit_box_fwhm_mult)
@@ -1224,6 +1243,12 @@ def run_psf(
                 fit_size=fit_size,
                 zero_point=cfg.zero_point,
                 residual_image=psf_residual,
+            )
+            extracted_flags = _extract_flags_array(psf_table)
+            psf_table["flags"] = (
+                extracted_flags
+                if extracted_flags is not None
+                else np.zeros(len(psf_table), dtype=int)
             )
     else:
         logger.info("PSF: skipping single-pass full-field PSFPhotometry (--skip-psf-full-fit).")

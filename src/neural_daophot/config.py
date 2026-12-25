@@ -20,6 +20,7 @@ ALLSTAR_BASE_COLUMNS = [
     "chi",
     "sharpness",
     "snr",
+    "flags",
 ]
 ALLSTAR_APCORR_COLUMNS = [*ALLSTAR_BASE_COLUMNS, "mag_apcorr", "mag_apcorr_err"]
 
@@ -265,7 +266,7 @@ class NeuralPSFConfig:
     grouping_radius_fwhm_mult: float = 2.0
     fit_box_fwhm_mult: float = 2.5
     max_group_size: int = 8
-    fitter_maxiters: int = 80
+    fitter_maxiters: int = 200
     fit_all_sources: bool = True
     min_fit_snr: float = 1.0
     zero_point: float = 25.0
@@ -307,8 +308,10 @@ class AllstarConfig:
     min_separation_fwhm: float = 0.75
     finder_type: str = "iraf"
     max_group_size: int = 8
-    fitter_maxiters: int = 80
+    fitter_maxiters: int = 200
     min_fit_snr: float = 1.0
+    min_nonconv_snr: float = 5.0
+    max_nonconv_chi: float = 5.0
     annulus_r_in_fwhm_mult: float = 4.0
     annulus_r_in_offset: float = 1.0
     annulus_r_out_fwhm_mult: float = 4.0
@@ -342,6 +345,14 @@ class AllstarConfig:
             raise ValueError("fitter_maxiters must be >= 1.")
         if not math.isfinite(self.min_fit_snr) or self.min_fit_snr < 0.0:
             raise ValueError("min_fit_snr must be finite and >= 0.")
+        if not math.isfinite(self.min_nonconv_snr) or self.min_nonconv_snr < 0.0:
+            raise ValueError(
+                f"min_nonconv_snr must be finite and >= 0; got {self.min_nonconv_snr}."
+            )
+        if not math.isfinite(self.max_nonconv_chi) or self.max_nonconv_chi <= 0.0:
+            raise ValueError(
+                f"max_nonconv_chi must be finite and > 0; got {self.max_nonconv_chi}."
+            )
         if self.finder_type not in VALID_FINDERS:
             raise ValueError(
                 f"Unsupported finder_type={self.finder_type!r}; choose from {VALID_FINDERS}."

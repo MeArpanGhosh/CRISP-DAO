@@ -32,7 +32,9 @@ from neural_daophot.config import (
 from neural_daophot.diagnostics import plot_allstar_residual, plot_allstar_sources
 from neural_daophot.io_utils import save_residual_fits, save_table_csv
 from neural_daophot.psf import (
+    FATAL_PHOTUTILS_FLAGS,
     _connected_components_within_radius,
+    _extract_flags_array,
     assign_bounded_group_ids,
     build_accepted_residual_image,
     build_pixel_error_map,
@@ -186,9 +188,6 @@ def _merge_joint_fit(
     if "iter_detected" in result_tab.colnames and "iter_detected" not in merged.colnames:
         merged["iter_detected"] = np.full(len(merged), int(niters), dtype=int)
     return merged
-
-
-_HARD_QUARANTINE_FLAGS = 2 | 4 | 64 | 128 | 256 | 4096
 
 
 def _col_or_fallback(tab: Table, candidates: tuple[str, ...]) -> str | None:
@@ -587,8 +586,9 @@ def _collect_tab_known_points(
             ff = np.asarray(tab[ff_col], dtype=float) if ff_col is not None else None
             if ff is not None:
                 ok_f &= np.isfinite(ff) & (ff > 0.0)
-            if "flags" in tab.colnames:
-                ok_f &= (np.asarray(tab["flags"], dtype=int) & _HARD_QUARANTINE_FLAGS) == 0
+            flags_arr = _extract_flags_array(tab)
+            if flags_arr is not None:
+                ok_f &= (flags_arr & FATAL_PHOTUTILS_FLAGS) == 0
             if np.any(ok_f):
                 pts.append(np.column_stack([xf[ok_f], yf[ok_f]]))
                 if ff is not None:
@@ -672,8 +672,9 @@ def _partition_active_and_quarantined(
     yf = np.asarray(plain[y_col], dtype=float)
     ff = np.asarray(plain[f_col], dtype=float)
     extra = np.isfinite(ff) & (ff > 0.0)
-    if "flags" in plain.colnames:
-        extra &= (np.asarray(plain["flags"], dtype=int) & _HARD_QUARANTINE_FLAGS) == 0
+    flags_arr = _extract_flags_array(plain)
+    if flags_arr is not None:
+        extra &= (flags_arr & FATAL_PHOTUTILS_FLAGS) == 0
 
     surv_mask = _prepare_fit_eligible_mask(
         xf,
@@ -1292,7 +1293,7 @@ def run_allstar(
     if len(init_guesses) == 0:
         empty = Table()
         for col in ALLSTAR_BASE_COLUMNS + ["flux_fit", "flux_err"]:
-            empty[col] = np.array([], dtype=int if col == "niter" else float)
+            empty[col] = np.array([], dtype=int if col in ("niter", "flags") else float)
         empty.meta["rejected_count"] = 0
         residual_image = image_sub.copy()
         if output_base is not None:
@@ -1372,12 +1373,23 @@ def run_allstar(
     else:
         allstar_table["niter"] = np.full(len(allstar_table), int(cfg.niters), dtype=int)
 
+    extracted_flags = _extract_flags_array(allstar_table)
+    flags_out = (
+        extracted_flags if extracted_flags is not None else np.zeros(len(allstar_table), dtype=int)
+    )
+    allstar_table["flags"] = flags_out
+
     ny_img, nx_img = data.shape
     xs_out = np.asarray(allstar_table["xcenter"], dtype=float)
     ys_out = np.asarray(allstar_table["ycenter"], dtype=float)
     mags_out = np.asarray(allstar_table["mag_inst"], dtype=float)
-    valid_out_mask = (
-        np.isfinite(mags_out)
+    mag_errs_out = np.asarray(allstar_table["mag_err"], dtype=float)
+    snrs_out = np.asarray(allstar_table["snr"], dtype=float)
+    chis_out = np.asarray(allstar_table["chi"], dtype=float)
+
+    base_ok = (
+        ((flags_out & FATAL_PHOTUTILS_FLAGS) == 0)
+        & np.isfinite(mags_out)
         & np.isfinite(xs_out)
         & np.isfinite(ys_out)
         & (xs_out >= 0.0)
@@ -1385,10 +1397,60 @@ def run_allstar(
         & (ys_out >= 0.0)
         & (ys_out <= float(ny_img))
     )
+    is_nonconv = (flags_out & 8) != 0
+    nonconv_promoted = (
+        base_ok
+        & is_nonconv
+        & ((flags_out & 16) == 0)
+        & np.isfinite(mag_errs_out)
+        & (mag_errs_out > 0.0)
+        & np.isfinite(snrs_out)
+        & (snrs_out >= float(cfg.min_nonconv_snr))
+        & np.isfinite(chis_out)
+        & (chis_out <= float(cfg.max_nonconv_chi))
+    )
+    valid_out_mask = base_ok & (~is_nonconv | nonconv_promoted)
     valid_table = allstar_table[valid_out_mask]
     rejected_table = allstar_table[~valid_out_mask]
+    if len(rejected_table) > 0:
+        rej_ff = (
+            np.asarray(rejected_table["flux_fit"], dtype=float)
+            if "flux_fit" in rejected_table.colnames
+            else np.full(len(rejected_table), np.nan, dtype=float)
+        )
+        rej_xf = np.asarray(rejected_table["xcenter"], dtype=float)
+        rej_yf = np.asarray(rejected_table["ycenter"], dtype=float)
+        rej_flags = _extract_flags_array(rejected_table)
+        rej_was_subtracted = (
+            np.isfinite(rej_xf) & np.isfinite(rej_yf) & np.isfinite(rej_ff) & (rej_ff > 0.0)
+        )
+        if rej_flags is not None:
+            rej_was_subtracted &= (rej_flags & FATAL_PHOTUTILS_FLAGS) == 0
+        if np.any(rej_was_subtracted):
+            resid_dim = resolve_residual_box_size(psf_model, stamp_size, fit_size)
+            rebuilt = build_accepted_residual_image(
+                image_sub,
+                valid_table,
+                psf_model,
+                resid_dim,
+                fallback_residual=None,
+            )
+            if rebuilt is not None:
+                residual_image = np.asarray(rebuilt, dtype=np.float64)
+    n_nonconv_promoted = int(np.sum(nonconv_promoted))
+    n_nonconv_rejected = int(np.sum(is_nonconv)) - n_nonconv_promoted
     valid_table.meta["rejected_count"] = len(rejected_table)
+    valid_table.meta["nonconv_promoted"] = n_nonconv_promoted
+    valid_table.meta["nonconv_rejected"] = n_nonconv_rejected
 
+    logger.info(
+        "ALLSTAR flag-8 (no_convergence) gate: %d promoted, %d rejected "
+        "(min_snr=%.2f, max_chi=%.2f).",
+        n_nonconv_promoted,
+        n_nonconv_rejected,
+        cfg.min_nonconv_snr,
+        cfg.max_nonconv_chi,
+    )
     logger.info(
         "ALLSTAR completed: %d valid source(s), %d rejected/non-converged source(s).",
         len(valid_table),
@@ -1404,7 +1466,7 @@ def run_allstar(
             label="ALLSTAR photometry results",
         )
         rejected_cols = [
-            c for c in [*ALLSTAR_BASE_COLUMNS, "flux_fit", "flags"] if c in rejected_table.colnames
+            c for c in [*ALLSTAR_BASE_COLUMNS, "flux_fit"] if c in rejected_table.colnames
         ]
         save_table_csv(
             rejected_table,

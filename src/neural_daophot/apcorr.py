@@ -378,6 +378,13 @@ def _match_daomag_to_allstar_with_rows(
         else np.full(len(allstar_table), np.nan, dtype=float)
     )
     valid_als = np.isfinite(als_x) & np.isfinite(als_y) & np.isfinite(als_mag)
+    if "flags" in allstar_table.colnames:
+        col_flags = allstar_table["flags"]
+        raw_flags = col_flags.filled(0) if hasattr(col_flags, "filled") else col_flags
+        als_flags = np.asarray(raw_flags, dtype=int)
+        # Exclude non-converged (8), missing-covariance (16), near-bound (32), and fatal bits.
+        excluded_flags = 8 | 16 | 32 | 2 | 4 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096
+        valid_als &= (als_flags & excluded_flags) == 0
     if not np.any(valid_als):
         empty = np.array([], dtype=float)
         return empty, empty, empty, np.array([], dtype=int), empty, empty

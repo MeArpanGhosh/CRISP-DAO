@@ -203,8 +203,8 @@ def build_parser() -> argparse.ArgumentParser:
     psf_grp.add_argument(
         "--fitter-maxiters",
         type=int,
-        default=80,
-        help="Maximum optimizer iterations per PSF/ALLSTAR group fit (default: 80).",
+        default=200,
+        help="Maximum optimizer iterations per PSF/ALLSTAR group fit (default: 200).",
     )
     psf_grp.add_argument(
         "--skip-psf-full-fit",
@@ -220,6 +220,22 @@ def build_parser() -> argparse.ArgumentParser:
     als_grp = parser.add_argument_group("ALLSTAR & Aperture Correction (CoG)")
     als_grp.add_argument(
         "--allstar-niters", type=int, default=3, help="ALLSTAR subtraction cycles (default: 3)."
+    )
+    als_grp.add_argument(
+        "--min-nonconv-snr",
+        type=float,
+        default=5.0,
+        help=(
+            "Minimum SNR required to retain a non-converged (flags & 8) ALLSTAR fit (default: 5.0)."
+        ),
+    )
+    als_grp.add_argument(
+        "--max-nonconv-chi",
+        type=float,
+        default=5.0,
+        help=(
+            "Maximum chi required to retain a non-converged (flags & 8) ALLSTAR fit (default: 5.0)."
+        ),
     )
     als_grp.add_argument(
         "--no-local-sky",
@@ -346,7 +362,7 @@ def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
     local_sky_enabled = bool(getattr(args, "local_sky", True))
     min_sep_fwhm = float(getattr(args, "min_separation_fwhm", 0.75))
     max_group_size = int(getattr(args, "max_group_size", 8))
-    fitter_maxiters = int(getattr(args, "fitter_maxiters", 80))
+    fitter_maxiters = int(getattr(args, "fitter_maxiters", 200))
     fit_all_psf_sources = not bool(getattr(args, "skip_psf_full_fit", False))
 
     return PipelineConfig(
@@ -398,6 +414,8 @@ def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
             finder_type=args.finder,
             max_group_size=max_group_size,
             fitter_maxiters=fitter_maxiters,
+            min_nonconv_snr=float(getattr(args, "min_nonconv_snr", 5.0)),
+            max_nonconv_chi=float(getattr(args, "max_nonconv_chi", 5.0)),
             annulus_r_in_fwhm_mult=phot_cfg.annulus_r_in_fwhm_mult,
             annulus_r_in_offset=phot_cfg.annulus_r_in_offset,
             annulus_r_out_fwhm_mult=phot_cfg.annulus_r_out_fwhm_mult,
@@ -671,6 +689,8 @@ def run_pipeline(fits_file: str, config: PipelineConfig) -> dict[str, Any]:
         "min_separation_fwhm": config.allstar.min_separation_fwhm,
         "max_group_size": config.allstar.max_group_size,
         "fitter_maxiters": config.allstar.fitter_maxiters,
+        "min_nonconv_snr": config.allstar.min_nonconv_snr,
+        "max_nonconv_chi": config.allstar.max_nonconv_chi,
         "annulus_r_in_px": float(r_in_allstar),
         "annulus_r_out_px": float(r_out_allstar),
     }

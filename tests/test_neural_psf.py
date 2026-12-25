@@ -13,6 +13,8 @@ from astropy.nddata import NDData
 from astropy.table import Table
 from photutils.psf import GriddedPSFModel
 
+from neural_daophot import allstar as allstar_mod
+from neural_daophot import psf as psf_mod
 from neural_daophot.cli import main as cli_main
 from neural_daophot.config import ApcorrConfig, NeuralPSFConfig, PipelineConfig
 from neural_daophot.neural_epsf import (
@@ -36,6 +38,8 @@ from neural_daophot.neural_epsf import (
     oversampled_psf_to_photutils_epsf,
 )
 from neural_daophot.psf import (
+    FATAL_PHOTUTILS_FLAGS,
+    PSF_CSV_COLUMNS,
     build_photutils_psf_model,
     build_safe_source_grouper,
     build_static_photutils_model,
@@ -647,7 +651,7 @@ def test_psf_metrics_residual_rejection_and_phot_pick_edges():
             "xcenter": [30.0, 34.0, 45.0],
             "ycenter": [30.0, 30.0, 45.0],
             "flux_fit": [1000.0, -500.0, 800.0],
-            "flags": [0, 0, 8],
+            "flags": [0, 0, 4096],
         }
     )
     resid_box = resolve_residual_box_size(static_model, stamp, 11)
@@ -780,3 +784,148 @@ def test_config_reproducibility_and_validation_guards():
     assert PipelineConfig(stop_after="psf").apcorr.enabled is False
     with pytest.raises(ValueError, match="apcorr cannot be enabled"):
         PipelineConfig(stop_after="psf", apcorr=ApcorrConfig(enabled=True))
+
+
+def test_shared_fatal_flags_bit8_nonfatal_bit16_no_covariance_and_psf_csv_flags(tmp_path: Path):
+    from neural_daophot.auto_params import AutoParams
+    from neural_daophot.pick import run_pick
+    from neural_daophot.psf import (
+        build_accepted_residual_image,
+        populate_psf_catalog_metrics,
+        resolve_residual_box_size,
+        run_psf,
+    )
+
+    expected_fatal = 2 | 4 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096
+    assert FATAL_PHOTUTILS_FLAGS == expected_fatal
+    assert psf_mod.FATAL_PHOTUTILS_FLAGS == expected_fatal
+    assert allstar_mod.FATAL_PHOTUTILS_FLAGS is FATAL_PHOTUTILS_FLAGS
+    assert not hasattr(allstar_mod, "_HARD_QUARANTINE_FLAGS")
+    assert (FATAL_PHOTUTILS_FLAGS & 8) == 0
+    assert (FATAL_PHOTUTILS_FLAGS & 16) == 0
+
+    stamp, ovs = 15, 2
+    psf_over = make_oversampled_moffat(stamp, ovs, alpha=1.8, beta=3.0)
+    static_model = build_static_photutils_model(
+        oversampled_psf_to_photutils_epsf(psf_over, ovs), ovs
+    )
+    shape = (96, 96)
+    yy, xx = np.mgrid[: shape[0], : shape[1]]
+    coords = [
+        (20.0, 20.0),
+        (48.0, 20.0),
+        (76.0, 20.0),
+        (20.0, 72.0),
+        (48.0, 72.0),
+        (76.0, 72.0),
+    ]
+    img = np.zeros(shape, dtype=float)
+    for xc, yc in coords:
+        img += np.asarray(static_model.evaluate(xx, yy, 5000.0, xc, yc), dtype=float)
+
+    ap = AutoParams(
+        fwhm=3.0,
+        sky=0.0,
+        sigma=1.0,
+        datamin=-50.0,
+        datamax=60000.0,
+        detection_threshold=5.0,
+        saturation=65000.0,
+        gain=1.0,
+        readnoise=1.0,
+        n_initial_sources=6,
+        param_sources={},
+    )
+    tbl = Table(
+        {
+            "xcenter": [c[0] for c in coords],
+            "ycenter": [c[1] for c in coords],
+            "flux_fit": np.full(6, 5000.0),
+            "flux_err": [50.0, 50.0, np.nan, 50.0, 50.0, 50.0],
+            "flags": [0, 8, 16, 512, 1024, 2048],
+        }
+    )
+    resid_box = resolve_residual_box_size(static_model, stamp, 9)
+    resid = build_accepted_residual_image(img, tbl, static_model, resid_box)
+    # Rows 0 (flags=0), 1 (flags=8), 2 (flags=16) subtracted cleanly; fatal 512/1024/2048 skipped
+    assert abs(float(resid[20, 48])) < 1e-3
+    assert abs(float(resid[20, 76])) < 1e-3
+    assert float(resid[72, 20]) > 100.0
+    assert float(resid[72, 48]) > 100.0
+    assert float(resid[72, 76]) > 100.0
+
+    populate_psf_catalog_metrics(
+        tbl,
+        img,
+        static_model,
+        ap,
+        fit_size=9,
+        zero_point=25.0,
+        residual_image=resid,
+    )
+    assert np.isfinite(tbl["mag_inst"][1]) and np.isfinite(tbl["snr"][1])
+    assert np.isfinite(tbl["sharpness"][1])
+    # Bit 16 (no_covariance): valid flux & mag_inst intact, uncertainties NaN
+    assert np.isclose(float(tbl["flux_fit"][2]), 5000.0)
+    assert np.isfinite(tbl["mag_inst"][2])
+    assert np.isnan(tbl["flux_err"][2]) and np.isnan(tbl["mag_err"][2]) and np.isnan(tbl["snr"][2])
+    # Fatal 512/1024/2048 rows invalidated cleanly
+    for idx in (3, 4, 5):
+        assert np.isnan(tbl["mag_inst"][idx]) and np.isnan(tbl["mag_err"][idx])
+        assert np.isnan(tbl["snr"][idx]) and np.isnan(tbl["sharpness"][idx])
+
+    # Run Task 4 PSF end-to-end and verify integer `flags` column is saved in CSV
+    field_shape = (140, 140)
+    rng = np.random.default_rng(12)
+    fy, fx = np.mgrid[: field_shape[0], : field_shape[1]]
+    field = rng.normal(50.0, 2.0, size=field_shape)
+    field_stars = [(30.0, 30.0), (105.0, 32.0), (32.0, 105.0), (105.0, 105.0), (68.0, 68.0)]
+    for xc, yc in field_stars:
+        field += np.asarray(static_model.evaluate(fx, fy, 15000.0, xc, yc), dtype=float)
+    ap_field = AutoParams(
+        fwhm=3.0,
+        sky=50.0,
+        sigma=2.0,
+        datamin=40.0,
+        datamax=60000.0,
+        detection_threshold=10.0,
+        saturation=65000.0,
+        gain=1.0,
+        readnoise=2.0,
+        n_initial_sources=5,
+        param_sources={},
+    )
+    dm_tbl = Table(
+        {
+            "xcenter": [s[0] for s in field_stars],
+            "ycenter": [s[1] for s in field_stars],
+            "aperture_sum_bkgsub": np.full(len(field_stars), 14000.0),
+            "mag_inst": np.full(len(field_stars), 14.6),
+            "mag_err": np.full(len(field_stars), 0.01),
+            "snr": np.full(len(field_stars), 100.0),
+        }
+    )
+    pick_tbl = run_pick(field, dm_tbl, ap_field)
+    out_base = str(tmp_path / "psf_flags")
+    psf_res = run_psf(
+        data=field,
+        daomag_table=dm_tbl,
+        pick_table=pick_tbl,
+        auto_params=ap_field,
+        psf_config=NeuralPSFConfig(
+            stamp_size=15,
+            oversampling=2,
+            iterations=1,
+            epochs=5,
+            channels=8,
+            grid_size=2,
+            device="cpu",
+            fit_all_sources=True,
+        ),
+        output_base=out_base,
+    )
+    assert "flags" in PSF_CSV_COLUMNS
+    psf_csv = Table.read(f"{out_base}_psf_photometry.csv", format="csv")
+    assert psf_csv.colnames == PSF_CSV_COLUMNS
+    assert psf_csv["flags"].dtype.kind in ("i", "u")
+    assert len(psf_res.psf_table) == len(field_stars)

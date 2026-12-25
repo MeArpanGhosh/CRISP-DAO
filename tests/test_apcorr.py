@@ -756,3 +756,38 @@ def test_apcorr_total_tie_ref_sky_noise_and_partial_overlap_floor():
             assert any("No usable CoG measurements" in t for t in captured_texts)
         finally:
             Axes.text = orig_ax_text
+
+
+def test_apcorr_excludes_nonconv_nocov_and_nearbound_allstar_flags(cog_context):
+    image = cog_context["image"]
+    auto_params = cog_context["auto_params"]
+    daomag = cog_context["daomag"]
+    als_no_flags = cog_context["allstar"].copy()
+
+    # Legacy table without `flags` column keeps all matched stars cleanly
+    res_no_flags = run_aperture_correction(
+        data=image,
+        daomag_table=daomag.copy(),
+        auto_params=auto_params,
+        config=ApcorrConfig(target="total"),
+        allstar_table=als_no_flags,
+    )
+    assert res_no_flags["n_matched_stars"] == 8
+
+    # Stars with flags 8, 16, or 32 are excluded from calibration tie even if bright/matched
+    als_flagged = cog_context["allstar"].copy()
+    als_flagged["mag_inst"][0] += 2.0
+    als_flagged["mag_inst"][1] -= 1.5
+    als_flagged["mag_inst"][2] += 1.8
+    als_flagged["flags"] = np.array([8, 16, 32, 0, 0, 0, 0, 0], dtype=int)
+
+    res_flagged = run_aperture_correction(
+        data=image,
+        daomag_table=daomag.copy(),
+        auto_params=auto_params,
+        config=ApcorrConfig(target="total"),
+        allstar_table=als_flagged,
+    )
+    assert res_flagged["n_matched_stars"] == 5
+    assert abs(res_flagged["delta_m_psf_to_tot"] - (-0.18)) < 0.03
+    assert np.all(np.isfinite(als_flagged["mag_apcorr"]))
