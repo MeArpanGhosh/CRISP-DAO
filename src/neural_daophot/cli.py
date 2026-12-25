@@ -203,8 +203,8 @@ def build_parser() -> argparse.ArgumentParser:
     psf_grp.add_argument(
         "--fitter-maxiters",
         type=int,
-        default=60,
-        help="Maximum optimizer iterations per PSF/ALLSTAR group fit (default: 60).",
+        default=80,
+        help="Maximum optimizer iterations per PSF/ALLSTAR group fit (default: 80).",
     )
     psf_grp.add_argument(
         "--skip-psf-full-fit",
@@ -346,7 +346,7 @@ def _config_from_args(args: argparse.Namespace) -> PipelineConfig:
     local_sky_enabled = bool(getattr(args, "local_sky", True))
     min_sep_fwhm = float(getattr(args, "min_separation_fwhm", 0.75))
     max_group_size = int(getattr(args, "max_group_size", 8))
-    fitter_maxiters = int(getattr(args, "fitter_maxiters", 60))
+    fitter_maxiters = int(getattr(args, "fitter_maxiters", 80))
     fit_all_psf_sources = not bool(getattr(args, "skip_psf_full_fit", False))
 
     return PipelineConfig(

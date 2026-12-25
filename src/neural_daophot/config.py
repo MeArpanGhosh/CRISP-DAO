@@ -265,7 +265,7 @@ class NeuralPSFConfig:
     grouping_radius_fwhm_mult: float = 2.0
     fit_box_fwhm_mult: float = 2.5
     max_group_size: int = 8
-    fitter_maxiters: int = 60
+    fitter_maxiters: int = 80
     fit_all_sources: bool = True
     min_fit_snr: float = 1.0
     zero_point: float = 25.0
@@ -307,7 +307,7 @@ class AllstarConfig:
     min_separation_fwhm: float = 0.75
     finder_type: str = "iraf"
     max_group_size: int = 8
-    fitter_maxiters: int = 60
+    fitter_maxiters: int = 80
     min_fit_snr: float = 1.0
     annulus_r_in_fwhm_mult: float = 4.0
     annulus_r_in_offset: float = 1.0

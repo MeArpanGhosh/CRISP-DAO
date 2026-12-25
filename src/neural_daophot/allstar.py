@@ -423,12 +423,26 @@ def _call_psf_photometry(
     if "flux_0" in fit_init.colnames and "flux_init" not in fit_init.colnames:
         fit_init.rename_column("flux_0", "flux_init")
 
+    # Photutils <= 2.2 assumes contiguous 1..N `id` indexing internally; normalize and remap back.
+    orig_ids: np.ndarray | None = None
+    if "id" in fit_init.colnames and len(fit_init) > 0:
+        orig_ids = np.asarray(fit_init["id"], dtype=int).copy()
+        fit_init["id"] = np.arange(1, len(fit_init) + 1, dtype=int)
+
     call_kwargs: dict[str, Any] = {"init_params": fit_init}
     if has_varkw or "error" in call_sig:
         call_kwargs["error"] = error_map
     if has_nans and (has_varkw or "mask" in call_sig):
         call_kwargs["mask"] = nan_mask
-    return fitter(image_sub, **call_kwargs)
+    res_tab = fitter(image_sub, **call_kwargs)
+    if orig_ids is not None and "id" in res_tab.colnames and len(res_tab) > 0:
+        remapped_ids = np.asarray(res_tab["id"], dtype=int).copy()
+        for out_idx, raw_rid in enumerate(remapped_ids):
+            pos = int(raw_rid) - 1
+            if 0 <= pos < len(orig_ids):
+                remapped_ids[out_idx] = int(orig_ids[pos])
+        res_tab["id"] = remapped_ids
+    return res_tab
 
 
 def _safe_make_residual(fitter: Any, image_sub: np.ndarray, resid_dim: int) -> np.ndarray | None:

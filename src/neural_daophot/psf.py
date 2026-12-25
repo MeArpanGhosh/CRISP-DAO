@@ -882,7 +882,7 @@ def _run_single_pass_photutils(
     stamp_size: int,
     fwhm: float = 3.0,
     max_group_size: int = 8,
-    fitter_maxiters: int = 60,
+    fitter_maxiters: int = 80,
 ) -> tuple[Table, np.ndarray | None]:
     """Run single-pass PSF photometry and return results plus joint residual image."""
     fitshape = (fit_size, fit_size)
